@@ -1,0 +1,58 @@
+name: PlanT
+
+use_mpc_controls : True
+# [a, κ] per-dimension weights
+a_loss_weight: 1.0
+k_loss_weight: 20.0
+# KIST 3-phase loss weights
+inter_loss_weight: 0.5   # Intermediate head (Phase-1 중간 헤드 [a, k] )
+traj_loss_weight:  1.0   # Kinematic trajectory (x,y)
+final_loss_weight: 1.0   # Final head (Phase-2 최종 헤드 [a, k] )
+
+waypoints:
+  representation: waypoints
+  generator: singlegru
+  path_len:  0
+  wps_len: 15
+
+  bins_speed: 8
+
+  path_weight: 0
+  wps_weight: 0
+  speed_weight: 0
+  gru_hidden_size: 64
+
+training:
+  range: 50  
+  range_factor_front: 2
+  input_ego_speed: True
+  input_target_speed: True
+  input_bev: False
+  input_static_cars: False
+  filter_routes: False
+
+  max_epochs: 100
+  batch_size: 256
+  learning_rate: 0.0001 # 1e-4
+  betas: [0.9, 0.95]
+  grad_norm_clip: 1.0
+  weight_decay: 0.01 # only applied on matmul weights
+
+  log_path: log/
+  num_workers: 8 # for DataLoader
+  seq_len: 1
+  augment: False
+  augment_parked: False
+
+pre_training:
+  forecastLoss_weight: 0
+  future_timestep: 1
+  quantize: True
+  precision_pos: 7 # 7: 0.5meters
+  precision_speed: 6 # 4: 3.75km/h # changed from 4 to 5 bcs speed was changed from 60 to 120
+  precision_angle: 5 # 5: 11.25degrees
+
+network:
+  hf_checkpoint: prajjwal1/bert-medium #prajjwal1/bert-tiny, prajjwal1/bert-mini, prajjwal1/bert-small, prajjwal1/bert-medium
+  use_dropout: True
+  embd_pdrop: 0.1

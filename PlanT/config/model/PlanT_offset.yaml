@@ -1,0 +1,95 @@
+name: PlanT_offset
+
+use_mpc_controls: True
+a_max: 8.0
+d_max: 1.22
+
+# ── joint loss 가중 ──
+a_loss_weight:          1.0     # Phase-1 control (accel)
+delta_loss_weight:      30.0    # Phase-1 control (steer)
+inter_traj_loss_weight: 0.3     # Phase-1 cross-track traj
+offset_loss_weight:     1.0     # ★Phase-2 offset CE★
+# offset class weight (불균형: 0m 많음 → 낮게, ±2/±3 높게). sampler 쓰면 무시.
+offset_class_weight:   [3.0, 2.0, 1.5, 0.3, 1.5, 2.0, 3.0]   # [-3..+3m]
+use_sampler:            True    # balanced sampler (희소 offset oversample) — 권장
+viz_every:              200     # 후보 궤적 시각화 주기 (step)
+viz_dir:               viz_offset
+
+# ── consequence (objective 기반 offset 선택) — model.use_consequence=true 로 켜기 ──
+use_consequence:        False   # True면 active_offset 모방 대신 ★cost 최소화★
+conseq_w:               1.0     # consequence cost 가중
+anchor_w:               0.3     # active_offset CE anchor (초기 안정 유도)
+conseq_safe_r:          2.5     # 충돌 안전 횡간격 (m) — ±3 후보가 중앙 NPC를 비낄 수 있게
+conseq_w_col:           1.0     # 충돌 cost
+conseq_w_dev:           0.12    # deviation cost (안전하면 raceline 선호)
+conseq_w_bnd:           0.5     # boundary cost (|c0+offset| > lateral_limit=6 면 트랙밖)
+
+# CF 후보 (offset rollout K개) — 모델에선 OFFSET_CLASSES 사용, 아래는 호환용
+n_candidates: 7
+eps_delta:    0.05
+eps_a:        1.0
+
+# (KIST_CF __init__ 호환용 — 미사용이지만 키는 있어야 함)
+inter_loss_weight: 1.0
+final_loss_weight: 1.0
+traj_loss_weight: 1.0
+improve_loss_weight: 0.5
+lateral_traj_weight: 3.0
+use_crosstrack: True
+boundary_loss_weight: 0.3
+smooth_loss_weight: 0.0
+corner_loss_weight: 0.0
+consequence_weight: 0.0
+w_col: 1.0
+w_prog: 0.3
+safe_r: 4.0
+m2_beta: 3.0
+m2_w_bnd: 0.0
+lateral_limit: 6.0
+
+waypoints:
+  representation: waypoints
+  generator: singlegru
+  path_len:  0
+  wps_len: 15
+  bins_speed: 8
+  path_weight: 0
+  wps_weight: 0
+  speed_weight: 0
+  gru_hidden_size: 64
+
+training:
+  range: 50
+  range_factor_front: 2
+  input_ego_speed: True
+  input_target_speed: True
+  input_bev: False
+  input_static_cars: False
+  filter_routes: False
+
+  max_epochs: 50
+  batch_size: 512
+  learning_rate: 0.0002
+  betas: [0.9, 0.95]
+  grad_norm_clip: 1.0
+  weight_decay: 0.01
+
+  log_path: log/
+  num_workers: 12
+  seq_len: 6
+  hist_len: 0          # ★h0cross(hist0)에서 warm-start → 0 맞춰야 토큰 구조 일치★
+  augment: False
+  augment_parked: False
+
+pre_training:
+  forecastLoss_weight: 0
+  future_timestep: 1
+  quantize: True
+  precision_pos: 7
+  precision_speed: 6
+  precision_angle: 5
+
+network:
+  hf_checkpoint: prajjwal1/bert-medium
+  use_dropout: True
+  embd_pdrop: 0.1

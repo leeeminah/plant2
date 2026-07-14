@@ -1,0 +1,36 @@
+defaults:
+  - user: minah
+  - model: PlanT
+
+exp_folder_name: PlanT2_train
+hydra:
+  run:
+    dir: outputs/${exp_folder_name}/${expname}/${hydra.job.override_dirname}/${now:%Y-%m-%d_%H-%M-%S}
+  job:
+    config:
+      override_dirname:
+        exclude_keys:
+          - expname
+        kv_sep: '='
+        item_sep: '_'
+
+lrDecay_epoch: 30   # 0621 복원 (CF run). nogru는 50ep이라 사실상 상수였음
+
+# Seed is set by environment variable
+# seed: 1234
+debug: False
+visualize: False
+overfit: 0
+resume: False
+resume_path: ""
+use_caching: True    # 서브셋(120루트, ~60만프레임)이라 캐시가 RAM에 들어감 → 0622처럼 GPU 100% + 빠름
+custom_sampler: False
+gpus: 1
+
+expname: DEBUG
+wandb_name: training_PlanT_${hydra:job.override_dirname}
+save_dir: ${hydra:run.dir}
+
+# NOTE: This is unused currently and replaced by the DS environment variable to allow SLURM local paths
+# data_dir: /home/simon/PlanT_2_cleanup/PlanT_2_2025_07_24/data
+

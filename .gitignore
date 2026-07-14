@@ -1,0 +1,38 @@
+# ===== 데이터셋 (수 GB~수십 GB) =====
+**/mpc_plant_dataset*/
+**/birds_eye_view/
+**/speed_limits/
+**/*.tar
+**/*.zip
+
+# ===== 체크포인트 / 가중치 =====
+**/checkpoints*/
+ckpt/
+**/*.ckpt
+**/*.pt
+**/*.pth
+
+# ===== 대용량 데이터 파일 =====
+**/*.npy
+**/*.npz
+**/*.pkl          # routes/ raceline pkl 올리려면 아래 예외 참고
+**/*.pickle       # PlanT/util/Town*.pickle (CARLA 맵, 수십 MB)
+**/*.h5
+**/*.parquet
+
+# ===== 로그 / 실험 산출물 =====
+**/wandb/
+**/outputs/
+**/*.log
+**/drive_log*.json
+**/*timing_log*.json
+
+# ===== 파이썬 =====
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+.ipynb_checkpoints/
+
+# ===== 예외: 작은 raceline pkl은 올리고 싶으면 주석 해제 =====
+# !carla_garage/routes/
+# !carla_garage/routes/*.pkl

@@ -1,0 +1,64 @@
+name: PlanT_phase1
+
+use_mpc_controls : True
+# [a, δ] per-dimension weights
+a_loss_weight: 1.0
+delta_loss_weight: 20.0  # delta(δ) 조향각 가중치 — 단위 차이 보정
+# ★Phase-1 only: inter(중간헤드) + inter rollout(traj)만★ — final 제거
+inter_loss_weight: 1.0   # ★Intermediate head (Phase-1 control [a,δ]) — 주 손실★
+traj_loss_weight:  1.0   # ★inter rollout 궤적(x,y) vs MPC 궤적★ (= kinematic_forward(pred_inter))
+final_loss_weight: 0.0   # ★final head 안 씀 (0)★
+boundary_loss_weight: 0.0
+lateral_limit: 6.0       # centerline 기준 트랙 경계
+
+waypoints:
+  representation: waypoints
+  generator: singlegru
+  path_len:  0
+  wps_len: 15
+  bins_speed: 8
+  path_weight: 0
+  wps_weight: 0
+  speed_weight: 0
+  gru_hidden_size: 64
+
+training:
+  range: 50
+  range_factor_front: 2
+  input_ego_speed: True
+  input_target_speed: True
+  input_bev: False
+  input_static_cars: False
+  filter_routes: False
+
+  max_epochs: 100
+  batch_size: 512
+  learning_rate: 0.0002
+  betas: [0.9, 0.95]
+  grad_norm_clip: 1.0
+  weight_decay: 0.01
+
+  log_path: log/
+  num_workers: 8
+  seq_len: 6
+  hist_len: 0
+  augment: False
+  augment_parked: False
+
+  overtake_range:     25.0
+  overtake_lat:        6.0
+  overtake_gain:      15.0
+  overtake_side_gain:  3.5
+
+pre_training:
+  forecastLoss_weight: 0
+  future_timestep: 1
+  quantize: True
+  precision_pos: 7
+  precision_speed: 6
+  precision_angle: 5
+
+network:
+  hf_checkpoint: prajjwal1/bert-medium
+  use_dropout: True
+  embd_pdrop: 0.1

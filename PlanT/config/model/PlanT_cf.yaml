@@ -1,0 +1,92 @@
+name: PlanT_cf
+
+use_mpc_controls: True
+
+# Control normalization ranges (데이터 수집 MPC 실제 제한값)
+# NOTE: 실제 정규화는 model_race_counterfactual.py의 A_MAX/D_MAX를 씀 (아래는 문서용)
+a_max: 8.0    # m/s²  — Tesla MPC accel cap (object_v2 max=8.0). AMG는 13
+d_max: 1.22   # rad   — MPC max_steer_angle (차량 무관)
+
+# [a, δ] per-dimension weights (물리 단위)
+a_loss_weight:     1.0       # 0621 복원 (코너 감속은 a_long_real GT가 직접 담당 → a 가중 band-aid 불필요)
+delta_loss_weight: 30.0      # 0621 복원 (조향 강조)
+
+# CF-KIST loss weights — Phase별 역할 분리
+#   Phase-1 = MPC 모방 anchor (action + 약한 traj)
+#   Phase-2 = consequence refine (waypoints traj + improvement)
+inter_loss_weight:      1.0    # L_inter_action  (u_inter ≈ mpc_controls)
+inter_traj_loss_weight: 0.3    # L_inter_traj    (kinematic(u_inter) ≈ mpc_trajectory) — 0.5 역효과 → 0.3 복귀
+final_loss_weight:      1.0    # 0621 복원 (consequence 끄고 순수 imitation)
+traj_loss_weight:       1.0    # 0621 복원
+improve_loss_weight:    0.5    # 0621 복원
+lateral_traj_weight:    3.0    # 0621 값 — 이제 cross-track(raceline 횡)에 적용됨
+use_crosstrack:         True   # ★ raceline 접선 cross-track 분해 (곡선 무관 회피 정조준)
+boundary_loss_weight:   0.3    # centerline boundary
+smooth_loss_weight:     0.0   # 0→0.05 (residual): 보정(weighted_pert) 급변 벌점 → 급조향/급가속 후보 억제(박사님 3순위)
+corner_loss_weight:     0.0    # 변수 통제 (불균형 보정은 traj loss로 대체)
+
+# ── M2: consequence-aware selection (softmax를 결과기반 선택으로 학습) ──
+consequence_weight:     0.0    # 1→2: progress 신호(spread 0.05)가 약해 증폭
+w_col:                  1.0    # 충돌위험 가중 (NPC를 score에 끌어들이는 핵심)
+w_prog:                 0.3    # 0→0.3: 추월 보상. safe_gate로 정면돌진 방지. 브레이크-팔로우→추월 유도
+safe_r:                 4.0    # 충돌 안전반경 (m) — perturbation shift와 비슷해야 구별됨
+m2_beta:                3.0    # 충돌 softplus 날카로움 (2→3: gradient↑)
+m2_w_bnd:               0.0    # consequence=충돌만. 트랙이탈을 open-loop 후보(1.5s 투영)에 벌하면
+                               #        22m/s에서 모든 조향이 ~9m로 트랙초과 찍혀 회피가 다 죽음(검증됨).
+                               #        트랙은 별도 boundary_loss(실제 실행궤적, closed-loop일치)가 담당.
+
+lateral_limit: 6.0           # 4→6 원복: limit 4는 boundary가 조향을 억제(62%)해 역효과 (96%→30%)
+
+# Counterfactual perturbation config (물리 단위 → 내부에서 정규화)
+n_candidates: 7              # K fixed perturbation candidates
+eps_delta:    0.05          # 0.05→0.075 (옵션B): 추월 보정력↑. 0.1은 고속서 lateral 과대→불안정, 단계적으로.
+eps_a:        1.0            # Acceleration perturbation (m/s²). 유지(1.5는 다음 ablation)
+
+waypoints:
+  representation: waypoints
+  generator: singlegru
+  path_len:  0
+  wps_len: 15
+
+  bins_speed: 8
+
+  path_weight: 0
+  wps_weight: 0
+  speed_weight: 0
+  gru_hidden_size: 64
+
+training:
+  range: 50
+  range_factor_front: 2
+  input_ego_speed: True
+  input_target_speed: True
+  input_bev: False
+  input_static_cars: False
+  filter_routes: False
+
+  max_epochs: 50
+  batch_size: 512
+  learning_rate: 0.0002      # nogru값 (0.0006 → 0.0002)
+  betas: [0.9, 0.95]
+  grad_norm_clip: 1.0
+  weight_decay: 0.01
+
+  log_path: log/
+  num_workers: 12    # 캐싱 ON (서브셋) → Manager 부하 줄이려 12 (0622 수준, 안정)
+  seq_len: 6
+  hist_len: 5    # DAgger: 629_2(hist5)로 수집했으니 재학습도 hist5 (안정 주행)
+  augment: False
+  augment_parked: False
+
+pre_training:
+  forecastLoss_weight: 0
+  future_timestep: 1
+  quantize: True
+  precision_pos: 7
+  precision_speed: 6
+  precision_angle: 5
+
+network:
+  hf_checkpoint: prajjwal1/bert-medium
+  use_dropout: True
+  embd_pdrop: 0.1

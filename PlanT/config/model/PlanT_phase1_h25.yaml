@@ -1,0 +1,65 @@
+name: PlanT_phase1_h25
+
+use_mpc_controls : True
+a_loss_weight: 1.0
+delta_loss_weight: 20.0
+# ★Phase-1 only, long-horizon 2.5s★: inter(중간헤드) + inter rollout(traj)만
+inter_loss_weight: 1.0   # intermediate_head 제어 [a,δ] (★앞 15스텝만 = mpc_ctrl_len★)
+traj_loss_weight:  1.0   # inter rollout 궤적 vs ★실제 주행궤적 25스텝(mpc_trajectory=waypoints)★
+final_loss_weight: 0.0   # final 안 씀
+boundary_loss_weight: 0.0
+lateral_limit: 6.0
+# ★MPC horizon(15)까지만 진짜 제어 GT — 이후 padding이라 control loss 제외★ (traj loss가 뒤 10스텝 감독)
+mpc_ctrl_len: 15
+
+waypoints:
+  representation: waypoints
+  generator: singlegru
+  path_len:  0
+  wps_len: 25          # ★2.5초 horizon (15→25 step)★ — rollout이 100m(racing)까지 닿음
+  bins_speed: 8
+  path_weight: 0
+  wps_weight: 0
+  speed_weight: 0
+  gru_hidden_size: 64
+
+training:
+  range: 50
+  range_factor_front: 2
+  input_ego_speed: True
+  input_target_speed: True
+  input_bev: False
+  input_static_cars: False
+  filter_routes: False
+
+  max_epochs: 100
+  batch_size: 512
+  learning_rate: 0.0002
+  betas: [0.9, 0.95]
+  grad_norm_clip: 1.0
+  weight_decay: 0.01
+
+  log_path: log/
+  num_workers: 8
+  seq_len: 6
+  hist_len: 0
+  augment: False
+  augment_parked: False
+
+  overtake_range:     25.0
+  overtake_lat:        6.0
+  overtake_gain:      15.0
+  overtake_side_gain:  3.5
+
+pre_training:
+  forecastLoss_weight: 0
+  future_timestep: 1
+  quantize: True
+  precision_pos: 7
+  precision_speed: 6
+  precision_angle: 5
+
+network:
+  hf_checkpoint: prajjwal1/bert-medium
+  use_dropout: True
+  embd_pdrop: 0.1

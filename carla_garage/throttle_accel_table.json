@@ -1,0 +1,111 @@
+{
+  "throttle": {
+    "0.1": {
+      "mean_accel_ms2": -8.860895614642275e-07,
+      "speed_start_kmh": 3.0092613066337746e-05,
+      "speed_end_kmh": 2.0682341923587645e-05
+    },
+    "0.2": {
+      "mean_accel_ms2": 0.8468325336770325,
+      "speed_start_kmh": 2.7064002303949004e-05,
+      "speed_end_kmh": 8.99338857165239
+    },
+    "0.3": {
+      "mean_accel_ms2": 1.0085252880675921,
+      "speed_start_kmh": 4.886243760697737,
+      "speed_end_kmh": 15.596782319975567
+    },
+    "0.4": {
+      "mean_accel_ms2": 1.166027123384082,
+      "speed_start_kmh": 7.050183933086186,
+      "speed_end_kmh": 19.433391983425135
+    },
+    "0.5": {
+      "mean_accel_ms2": 1.6471516498655194,
+      "speed_start_kmh": 9.534902827446707,
+      "speed_end_kmh": 27.027653349018525
+    },
+    "0.6": {
+      "mean_accel_ms2": 2.3690205593926565,
+      "speed_start_kmh": 11.813868206472192,
+      "speed_end_kmh": 36.9728665472222
+    },
+    "0.7": {
+      "mean_accel_ms2": 3.1895478403336006,
+      "speed_start_kmh": 14.352733158169857,
+      "speed_end_kmh": 48.22573122251269
+    },
+    "0.8": {
+      "mean_accel_ms2": 4.082990898721446,
+      "speed_start_kmh": 16.91517118956525,
+      "speed_end_kmh": 60.276534533987004
+    },
+    "0.9": {
+      "mean_accel_ms2": 5.12653043793004,
+      "speed_start_kmh": 19.421621320274266,
+      "speed_end_kmh": 73.8653745710913
+    },
+    "1.0": {
+      "mean_accel_ms2": 6.4871248527106395,
+      "speed_start_kmh": 20.572015671926525,
+      "speed_end_kmh": 89.46528160771351
+    }
+  },
+  "brake": {
+    "0.1": {
+      "mean_accel_ms2": -2.2472921852366805,
+      "speed_start_kmh": 30.313761906628972,
+      "speed_end_kmh": 6.4475188994154236
+    },
+    "0.2": {
+      "mean_accel_ms2": -2.8308082731468756,
+      "speed_start_kmh": 30.063183860819827,
+      "speed_end_kmh": 0.0
+    },
+    "0.3": {
+      "mean_accel_ms2": -2.8069788537309397,
+      "speed_start_kmh": 29.81011542662258,
+      "speed_end_kmh": 0.0
+    },
+    "0.4": {
+      "mean_accel_ms2": -2.7869543744164793,
+      "speed_start_kmh": 29.59745545630301,
+      "speed_end_kmh": 0.0
+    },
+    "0.5": {
+      "mean_accel_ms2": -2.7677517584522366,
+      "speed_start_kmh": 29.393523674762754,
+      "speed_end_kmh": 0.0
+    },
+    "0.6": {
+      "mean_accel_ms2": -2.7480128005968147,
+      "speed_start_kmh": 29.183895942338175,
+      "speed_end_kmh": 0.0
+    },
+    "0.7": {
+      "mean_accel_ms2": -2.735370233456535,
+      "speed_start_kmh": 29.0496318793084,
+      "speed_end_kmh": 0.0
+    },
+    "0.8": {
+      "mean_accel_ms2": -2.7217255701645726,
+      "speed_start_kmh": 28.904725555147763,
+      "speed_end_kmh": 0.0
+    },
+    "0.9": {
+      "mean_accel_ms2": -2.7099434340251753,
+      "speed_start_kmh": 28.77959926934736,
+      "speed_end_kmh": 0.0
+    },
+    "1.0": {
+      "mean_accel_ms2": -2.7007381776709067,
+      "speed_start_kmh": 28.68183944686503,
+      "speed_end_kmh": 0.0
+    }
+  },
+  "physics": {
+    "mass": 1845.0,
+    "drag_coefficient": 0.15000000596046448,
+    "wheel_radius_cm": 37.0
+  }
+}

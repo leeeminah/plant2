@@ -1,0 +1,70 @@
+name: PlanT_single
+
+use_mpc_controls : True
+# [a, δ] per-dimension weights
+a_loss_weight: 1.0
+delta_loss_weight: 20.0  # delta(δ) 조향각 가중치 — 단위 차이 보정
+# single_stage loss: inter 없음, control(final) + trajectory(kinematic rollout)만
+inter_loss_weight: 0.0   # single_stage → inter head 없음 (0)
+traj_loss_weight:  1.0   # kinematic rollout 궤적 (x,y) vs MPC 궤적
+final_loss_weight: 1.0   # control head [a, δ] vs MPC 제어
+boundary_loss_weight: 0.0
+lateral_limit: 6.0
+
+waypoints:
+  representation: waypoints
+  generator: singlegru
+  path_len:  0
+  wps_len: 15
+
+  bins_speed: 8
+
+  path_weight: 0
+  wps_weight: 0
+  speed_weight: 0
+  gru_hidden_size: 64
+
+training:
+  range: 50
+  range_factor_front: 2
+  input_ego_speed: True
+  input_target_speed: True
+  input_bev: False
+  input_static_cars: False
+  filter_routes: False
+
+  max_epochs: 100
+  batch_size: 512
+  learning_rate: 0.0002 # 2e-4
+  betas: [0.9, 0.95]
+  grad_norm_clip: 1.0
+  weight_decay: 0.01
+
+  log_path: log/
+  num_workers: 8
+  seq_len: 6
+  hist_len: 0
+  augment: False
+  augment_parked: False
+
+  # 깨끗한 single-stage 첫 테스트: upweight 끔 (gain 0 → weight 항상 1, 균일 loss)
+  #   "split 제거만으로 회피되나"를 먼저 본다. 안 되면 그때 upweight 추가.
+  overtake_range:     25.0
+  overtake_lat:        6.0
+  overtake_gain:       0.0   # 0 = upweight 비활성 (PlanT처럼 순수)
+  overtake_side_gain:  1.0
+
+pre_training:
+  forecastLoss_weight: 0
+  future_timestep: 1
+  quantize: True
+  precision_pos: 7 # 7: 0.5meters
+  precision_speed: 6
+  precision_angle: 5
+
+network:
+
+  hf_checkpoint: prajjwal1/bert-medium #prajjwal1/bert-tiny, prajjwal1/bert-mini, prajjwal1/bert-small, prajjwal1/bert-medium
+  use_dropout: True
+  embd_pdrop: 0.1
+  single_stage: True   # split 제거: 8 layer 통째 → control_head → kinematic rollout

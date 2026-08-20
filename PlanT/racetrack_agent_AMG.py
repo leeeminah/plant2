@@ -57,9 +57,10 @@ from lit_module_race import LitHFLM
 # ──────────────────────────────────────────────────────────
 # 상수 (수집 FROZEN_CONFIG 와 동일)
 # ──────────────────────────────────────────────────────────
-RACELINE = f'{CARLA_GARAGE}/routes/track01_centerline_mincurv_latest_ggv17.pkl'   # before_v2 = ggv17(ay17)
+RACELINE = f'{CARLA_GARAGE}/routes/track01_centerline_mincurv_0814.pkl'   # 2026-08-14 ggv ax20.6/ay17.5 (수집과 동일 → v_ref·route 파리티)
 BOUNDARY = f'{CARLA_GARAGE}/routes/track01_boundary_only.pkl'
 SPAWN_XY = (-300.5, 73.6)
+# SPAWN_XY = (-212.5, -272.7)
 RESULTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results')  # 로그·그림 저장 폴더
 
 WHEELBASE   = 2.6324    # AMG racecar
@@ -75,7 +76,8 @@ SPEED_LIMIT_IDX = 3     # speed_cats[120] = 3
 HALF_WIDTH  = 1.0       # 반차폭 (트랙이탈 판정)
 ROUTE_DIST  = 100.0     # route lookahead 거리 (dataset_race와 반드시 일치). before_v2=100
 ROUTE_LEN   = 20        # route 포인트 수 (= wps_len)
-VREF_SCALE  = 1.0       # before_v2: 수집 vref_scale=1.0 (target_speed = 1.0×raceline_velocity)
+VREF_SCALE  = 0.96      # nosmooth_refvel096 수집 vref_scale=0.96 파리티 (scalar target_speed)
+SMOOTH_VEL  = False     # 수집 SMOOTH=0(raw v_ref) 파리티. True면 a_max=8 backward smoothing (옛 smoothed 데이터용)
 
 # 추론 체크포인트 폴더 — "17" 모델(ggv17/20.6, epoch030 = inference_log_17_final30)
 #   checkpoints/(0806_1)은 폐기 대상이라 여기로 되돌림. --checkpoint 로 개별 지정 가능
@@ -127,6 +129,7 @@ class RacelineTracker:
                 'x':          cos_h * dx + sin_h * dy,
                 'y':         -sin_h * dx + cos_h * dy,
                 'curvature':  wp.get('curvature', 0.0),
+                'velocity':   wp.get('velocity', 0.0),   # route [x,y,v_ref]용 raceline 목표속도
             })
         return local_wps, best_idx
 
@@ -141,7 +144,28 @@ class AMGAgent:
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
 
         print(f"Loading checkpoint: {checkpoint_path}")
-        self.lit = LitHFLM.load_from_checkpoint(checkpoint_path, map_location=self.device)
+        # 체크포인트 실제 구조에 맞춰 로드: state_dict에 frenet_emb 있나 자동감지 → config 정정
+        #   (route-only 모델인데 저장 config엔 input_frenet=True로 남은 불일치 방지 = Missing key 에러 해결)
+        from omegaconf import OmegaConf
+        _ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+        _hp = _ckpt['hyper_parameters']
+        _cfg = _hp['cfg'] if ('cfg' in _hp) else _hp
+        _has_frenet = any('frenet_emb' in k for k in _ckpt['state_dict'])
+        try:
+            OmegaConf.set_readonly(_cfg, False); OmegaConf.set_struct(_cfg, False)
+        except Exception:
+            pass
+        _cfg.model.training.input_frenet = _has_frenet   # state_dict 기준 강제
+        # route_emb in_features == 3 이면 [x,y,v_ref] (route에 목표속도 붙인 모델) → 자동감지
+        _route_vref = any(k.endswith('route_emb.weight') and v.ndim == 2 and v.shape[1] == 3
+                          for k, v in _ckpt['state_dict'].items())
+        _cfg.model.training.input_route_vref = _route_vref
+        self.input_route_vref = _route_vref
+        print(f"  route input : {'[x,y,v_ref] (v_ref 붙음)' if _route_vref else '[x,y] (geometry만)'}")
+        self.input_frenet = _has_frenet
+        self.lit = LitHFLM(_cfg)
+        self.lit.load_state_dict(_ckpt['state_dict'])
+        print(f"  input_frenet: {_has_frenet} (state_dict 자동감지 → config 정정)")
         self.lit.eval()
         self.lit.to(self.device)
 
@@ -171,7 +195,11 @@ class AMGAgent:
             [np.interp(d, dists, pts[:, 0]), np.interp(d, dists, pts[:, 1])]
             for d in sample_dists
         ], dtype=np.float32)
-        return route   # (20, 2)
+        if getattr(self, 'input_route_vref', False):     # [x,y]→[x,y,v_ref]: raceline vel을 같은 거리축 interp (학습과 동일)
+            vel = np.array([wp.get('velocity', 0.0) for wp in local_wps])
+            vref_s = np.interp(sample_dists, dists, vel).astype(np.float32)
+            route = np.concatenate([route, vref_s[:, None]], axis=1)   # (20, 3)
+        return route   # (20, 2 or 3)
 
     # ---- 추론: (a, δ) k=0 + horizon ----
     @torch.no_grad()
@@ -236,11 +264,15 @@ def _local_load_raceline(filepath, v_max=70.0):
 
 
 def load_raceline(filepath, v_max=70.0):
-    if _HAS_AMG:
-        raceline, _ = AMG.load_raceline(filepath, v_max=v_max)   # 수집과 100% 동일
-    else:
+    # 수집(collect_frenet_ggv17_corner)과 100% 동일: corner 컨트롤러 load_raceline + smooth_vel=SMOOTH_VEL.
+    # (비-corner AMG.load_raceline은 a_max=8 backward smoothing 강제 → raw 데이터(SMOOTH=0)와 v_ref 불일치)
+    try:
+        import mpc_race_controller_track_AMG_corner as _AMGc
+        raceline, _ = _AMGc.load_raceline(filepath, v_max=v_max, smooth_vel=SMOOTH_VEL)
+    except Exception as e:
+        print(f"⚠️ corner load_raceline 실패({e}) → 폴백(raw): {e}")
         raceline = _local_load_raceline(filepath, v_max=v_max)
-    print(f"Raceline: {len(raceline)} waypoints")
+    print(f"Raceline: {len(raceline)} waypoints (smooth_vel={SMOOTH_VEL})")
     return raceline
 
 

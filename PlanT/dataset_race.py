@@ -309,24 +309,32 @@ class PlanTDataset(Dataset):
             route_local_x =  cos_t * dx + sin_t * dy
             route_local_y = -sin_t * dx + cos_t * dy
             route_ego = np.stack([route_local_x, route_local_y], axis=1)  # (N, 2)
-            # 50m 범위로 균일 샘플링
+            # 100m 범위로 균일 샘플링 (route_dist=100 실험 — agent ROUTE_DIST와 반드시 일치)
             dists_r = np.cumsum(np.concatenate([[0.0], np.linalg.norm(np.diff(route_ego, axis=0), axis=1)]))
-            sample_dists = np.linspace(0.0, min(50.0, dists_r[-1]), target_len)
+            sample_dists = np.linspace(0.0, min(100.0, dists_r[-1]), target_len)
             route_spatial = np.array([
                 [np.interp(d, dists_r, route_ego[:, 0]),
                  np.interp(d, dists_r, route_ego[:, 1])]
                 for d in sample_dists
             ])
+            # ── [x,y]→[x,y,v_ref]: target_speed_profile(raceline vel, route와 동일 wps)을 같은 거리축 interp ──
+            if self.cfg_train.get("input_route_vref", False):
+                prof = np.array(measurements_data.get("target_speed_profile", []), dtype=float)
+                vref_s = (np.interp(sample_dists, dists_r, prof) if len(prof) == len(dists_r)
+                          else np.zeros(target_len))              # 구데이터/길이불일치 폴백
+                route_spatial = np.concatenate([route_spatial, vref_s[:, None]], axis=1)  # (target_len, 3)
             sample["route"] = route_spatial.tolist()
         else:
             # fallback: ego 궤적 사용
             dists = np.cumsum(np.concatenate([[0.0], np.linalg.norm(np.diff(ego_traj, axis=0), axis=1)]))
-            sample_dists = np.linspace(0.0, min(50.0, dists[-1]), target_len)
+            sample_dists = np.linspace(0.0, min(100.0, dists[-1]), target_len)
             route_spatial = np.array([
                 [np.interp(d, dists, ego_traj[:, 0]),
                  np.interp(d, dists, ego_traj[:, 1])]
                 for d in sample_dists
             ])
+            if self.cfg_train.get("input_route_vref", False):     # 폴백(route 부족): 프로파일 없음 → v_ref=0 (dim 맞춤)
+                route_spatial = np.concatenate([route_spatial, np.zeros((target_len, 1))], axis=1)
             sample["route"] = route_spatial.tolist()
         # print(f"ego_traj[0]: {ego_traj[0]}")   # 첫 번째 미래 포인트
         # print(f"ego_traj[1]: {ego_traj[1]}")   # 두 번째
@@ -360,13 +368,19 @@ class PlanTDataset(Dataset):
         # ================================================================
         # MPC controls (GT supervision)
         # ================================================================
-        if mpc_data is not None and mpc_data.get("feasible", False):
-            throttle = float(mpc_data.get("throttle", 0.0))
-            brake    = float(mpc_data.get("brake",    0.0))
-            steer    = float(mpc_data.get("steer",    0.0))
+        # MPC 타겟 = (a, δ) horizon 시퀀스. feasible이든 fallback이든 acceleration/delta 있으면 사용
+        if mpc_data is not None and mpc_data.get("acceleration") is not None:
+            a     = float(mpc_data["acceleration"])   # k=0 가속 (m/s²)
+            delta = float(mpc_data["delta"])          # k=0 조향각 (rad)
 
-            # 스칼라 값을 target_len만큼 반복 (현재 프레임의 제어 명령)
-            sample["mpc_controls"] = [[throttle, brake, steer]] * target_len
+            # MPC 20스텝 제어계획 U[:,0:N] 전체를 타겟으로 (horizon 상속)
+            accs = mpc_data.get("accelerations"); dels = mpc_data.get("deltas")
+            if accs is not None and dels is not None and len(accs) >= target_len:
+                sample["mpc_controls"] = [[float(accs[k]), float(dels[k])]
+                                          for k in range(target_len)]
+            else:
+                # fallback(infeasible): horizon 배열 없음 → 적용된 (a,δ) 반복
+                sample["mpc_controls"] = [[a, delta]] * target_len
 
             # MPC predicted trajectory → ego frame 변환
             mpc_traj_world = mpc_data.get("trajectory", [])
@@ -380,7 +394,7 @@ class PlanTDataset(Dataset):
             else:
                 sample["mpc_trajectory"] = sample["waypoints"]  # fallback
         else:
-            sample["mpc_controls"] = [[0.0, 0.0, 0.0]] * target_len
+            sample["mpc_controls"] = [[0.0, 0.0]] * target_len   # (a, δ) 2-dim
             sample["mpc_trajectory"] = sample["waypoints"]  # fallback
 
         # ================================================================
@@ -389,6 +403,17 @@ class PlanTDataset(Dataset):
         sample["ego_theta"]     = measurements_data["theta"]
         sample["target_speed"]  = measurements_data["target_speed"]
         sample["input_ego_speed"] = measurements_data["speed"]
+
+        # ── Frenet 오차상태 [e1, e2] (input_frenet=True일 때만; OFF면 기존과 동일) ──
+        if self.cfg_train.get("input_frenet", False):
+            e1_ = float(measurements_data["e1"])
+            if "e2" in measurements_data:                # v2 재수집엔 e2 로깅됨 (정확)
+                e2_ = float(measurements_data["e2"])
+            else:                                        # 구 데이터 폴백: theta+route로 e2 계산
+                _rt = np.array(measurements_data["route"]); _seg = _rt[1] - _rt[0]
+                _e2 = float(measurements_data["theta"]) - float(np.arctan2(_seg[1], _seg[0]))
+                e2_ = float(np.arctan2(np.sin(_e2), np.cos(_e2)))   # wrap [-pi, pi]
+            sample["frenet"] = [e1_, e2_]
 
         if measurements_data["brake"]:
             sample["target_speed"] = 0.0

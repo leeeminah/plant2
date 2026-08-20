@@ -471,11 +471,15 @@ def run_town04_racing(raceline_override=None, config_override=None):
         # ── MPC ──
         'horizon':         20,
         'dt':              0.1,
+        'warm_start':      os.environ.get('WARM_START', '1') != '0',   # WARM_START=0 → cold z0(primal)
+        'warm_init_point': os.environ.get('WARM_INITPOINT', os.environ.get('WARM_START', '1')) != '0',  # =0 → IPOPT init_point no (z0는 warm 유지). 기본은 WARM_START 따름
         'v_min':            0.0,
         'v_max':           60.0,     # 실측 top speed 60.3 m/s (217 km/h)
         'a_min':          -20.6,     # GGV ax_max 정합 (실측 제동 -25.5
         'a_max':           13.0,     # 실측 가속 (고속 감소 → 보수)
         'ay_max':          20.6,     # A1 δ깔때기 한계 (실측 그립 25.8×0.8)
+        'friction_ellipse': os.environ.get('ELLIPSE', '0') != '0',   # ELLIPSE=1 → ax-ay 마찰원 결합제약
+        'ax_fric':         20.6,     # 마찰원 반경(대칭). (a/20.6)²+(ay/20.6)²≤1
         # ── 트랙 바운더리 (boundary_only.pkl, 대칭 등폭) ──
         'd_left':           5.7,
         'd_right':          5.7,
@@ -492,7 +496,7 @@ def run_town04_racing(raceline_override=None, config_override=None):
         'r_delta':          20.0,   # δ 크기 페널티 (저속 과조향 방지)
         'rd_delta':         2000.0,   # Δδ 변화율 페널티 (저속 급조향 차단 — 0이면 δ 폭발)
         # ── 기타 ──
-        'target_laps':      5,   # 5랩 (랩타임 통계용; is_finished()가 lap_count≥이 값이면 brake+break)
+        'target_laps':      1,   # 5랩 (랩타임 통계용; is_finished()가 lap_count≥이 값이면 brake+break)
     }
 
     mpc      = MPCRaceController(vehicle, raceline, config=mpc_config)
@@ -687,8 +691,12 @@ def run_town04_racing(raceline_override=None, config_override=None):
             print(f"  Deadline ({deadline:.0f}ms) miss: {miss}/{len(timing_log)} ({100*miss/len(timing_log):.1f}%)")
             os.makedirs('results', exist_ok=True)   # 로그 전용 폴더 (코드 폴더 안 지저분하게)
             _nlaps   = max((r.get('lap', 0) for r in timing_log), default=0)   # 5랩이면 별도파일(1랩 로그 보존)
+            _ws  = os.environ.get('WARM_START', '1') != '0'
+            _wi  = os.environ.get('WARM_INITPOINT', os.environ.get('WARM_START', '1')) != '0'
+            _tag = '' if (_ws and _wi) else ('_cold' if not _ws else '_noinit')   # A=''  B=_noinit  C=_cold
+            if os.environ.get('ELLIPSE', '0') != '0': _tag += '_ellipse'          # friction circle → 별도파일(box 로그 보존)
             log_path = os.path.join('results',
-                                    f'mpc_timing_log_{_nlaps}lap.json' if _nlaps > 1 else 'mpc_timing_log.json')
+                                    f'mpc_timing_log{_tag}_{_nlaps}lap.json' if _nlaps > 1 else f'mpc_timing_log{_tag}.json')
             with open(log_path, 'w') as f:
                 json.dump(timing_log, f)
             print(f"  Saved → {log_path}")

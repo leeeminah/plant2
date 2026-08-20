@@ -87,13 +87,22 @@ class HFLM(nn.Module):
             self.drop = nn.Dropout(config_net.embd_pdrop)
 
         # self.route_emb = nn.Linear(20*2, self.n_embd)
-        self.route_emb = nn.Linear(2, self.n_embd)
+        # ── route 각 점에 목표속도 v_ref 붙임 [x,y,v_ref] (input_route_vref=True) → Linear(3) ──
+        #   False(기본)면 기존 [x,y] Linear(2)와 동일. dataset이 같은 flag로 route 3D 제공해야 함.
+        self.input_route_vref = self.config_all.model.training.get("input_route_vref", False)
+        self.route_emb = nn.Linear(3 if self.input_route_vref else 2, self.n_embd)
 
         self.speed_emb = nn.Embedding(4, self.n_embd)
 
         self.input_ego_speed = self.config_all.model.training.get("input_ego_speed", False)
         if self.input_ego_speed:
             self.ego_speed_emb = nn.Linear(1, self.n_embd)
+
+        # ── Frenet 오차상태 [e1, e2] 입력 (현재값 1토큰; horizon 아님) ──
+        #   input_frenet=False(기본)면 비활성 → 기존 동작과 동일
+        self.input_frenet = self.config_all.model.training.get("input_frenet", False)
+        if self.input_frenet:
+            self.frenet_emb = nn.Linear(2, self.n_embd)   # [e1(횡오차), e2(헤딩오차)] → 임베딩
 
         self.input_bev = self.config_all.model.training.get("input_bev", False)
 
@@ -146,9 +155,8 @@ class HFLM(nn.Module):
         self.apply(self._init_weights)
         if self.use_mpc_controls:
             if hasattr(self.control_generator, 'ctrl_output'):
-                nn.init.constant_(self.control_generator.ctrl_output.bias[0], 0.5)   # throttle mean
-                nn.init.constant_(self.control_generator.ctrl_output.bias[1], 0.0)   # brake mean
-                nn.init.constant_(self.control_generator.ctrl_output.bias[2], 0.0)   # steer mean
+                nn.init.constant_(self.control_generator.ctrl_output.bias[0], 0.0)   # a mean (정규화 후 0)
+                nn.init.constant_(self.control_generator.ctrl_output.bias[1], 0.0)   # δ mean (정규화 후 0)
 
     def _init_weights(self, module):
         if isinstance(module, (nn.Linear, nn.Embedding)):
@@ -284,6 +292,23 @@ class HFLM(nn.Module):
                 self._warned_no_target = True
         # ===============================================================
         
+        # ==================== Optional: Frenet error state [e1, e2] ====================
+        if self.input_frenet:
+            frenet_tok = self.frenet_emb(batch["frenet"])[:, None]  # (B,2)→(B,n_embd)→(B,1,n_embd)
+            embedding = torch.cat((embedding, frenet_tok), dim=1)
+
+            if not hasattr(self, '_debug_printed_frenet'):
+                print(f"\n✅ [DEBUG] frenet embedding added!")
+                print(f"  frenet [e1,e2]: {batch['frenet'][:3]}")
+                print(f"  frenet_tok shape: {frenet_tok.shape}")
+                print(f"  embedding shape after frenet: {embedding.shape}")
+                self._debug_printed_frenet = True
+        else:
+            if not hasattr(self, '_warned_no_frenet'):
+                print(f"\n⚠️ [WARNING] input_frenet is DISABLED!")
+                self._warned_no_frenet = True
+        # ===============================================================================
+
         # ==================== Optional: BEV ====================
         if self.input_bev:
             bev_tok = self.bev_encoder(batch["BEV"])[:, None]
@@ -335,43 +360,33 @@ class HFLM(nn.Module):
         
 # Control generators
 class LinearControls(nn.Module):
-    """Simple linear projection for vehicle controls"""
+    """Simple linear projection for vehicle controls → [a, δ]"""
     def __init__(self, n_embd):
         super().__init__()
-        self.ctrl_decoder = nn.Linear(n_embd, 3)  # [throttle, brake, steer]
+        self.ctrl_decoder = nn.Linear(n_embd, 2)  # [a, δ] (정규화 전 raw)
 
     def forward(self, tokens):
-        """
-        Args:
-            tokens: (B, T, n_embd)
-        Returns:
-            controls: (B, T, 3) - [throttle, brake, steer]
-        """
+        """tokens (B,T,n_embd) → controls (B,T,2) = [a, δ]"""
         return self.ctrl_decoder(tokens)
 
 class GRUControls(nn.Module):
-    """Autoregressive GRU for control generation"""
+    """Autoregressive GRU for control generation → [a, δ]"""
     def __init__(self, n_embd, ctrl_len):
         super().__init__()
         self.ctrl_head = nn.Linear(n_embd, 256)
-        self.gru_cell = nn.GRUCell(input_size=3, hidden_size=256)
-        self.ctrl_output = nn.Linear(256, 3)  # [throttle, brake, steer]
+        self.gru_cell = nn.GRUCell(input_size=2, hidden_size=256)
+        self.ctrl_output = nn.Linear(256, 2)  # [a, δ]
         self.ctrl_len = ctrl_len
 
     def forward(self, token):
-        """
-        Args:
-            token: (B, n_embd) - single token from transformer
-        Returns:
-            controls: (B, T, 3) - [throttle, brake, steer]
-        """
+        """token (B,n_embd) → controls (B,T,2) = [a, δ]"""
         if token.dim() == 3:
             token = token[:, 0, :]
 
         z = self.ctrl_head(token)
 
         output_ctrls = []
-        x = torch.zeros(size=(z.shape[0], 3), dtype=z.dtype, device=z.device)
+        x = torch.zeros(size=(z.shape[0], 2), dtype=z.dtype, device=z.device)
 
         for _ in range(self.ctrl_len):
             z = self.gru_cell(x, z)
@@ -381,20 +396,15 @@ class GRUControls(nn.Module):
         return torch.stack(output_ctrls, dim=1)
 
 class GRUControlsMulti(nn.Module):
-    """Multi-token GRU (InterFuser style)"""
+    """Multi-token GRU (InterFuser style) → [a, δ]"""
     def __init__(self, n_embd, ctrl_len):
         super().__init__()
         self.gru = nn.GRU(input_size=n_embd, hidden_size=64, batch_first=True)
-        self.decoder = nn.Linear(64, 3)  # [throttle, brake, steer]
+        self.decoder = nn.Linear(64, 2)  # [a, δ]
         self.ctrl_len = ctrl_len
 
     def forward(self, tokens):
-        """
-        Args:
-            tokens: (B, T, n_embd)
-        Returns:
-            controls: (B, T, 3) - [throttle, brake, steer]
-        """
+        """tokens (B,T,n_embd) → controls (B,T,2) = [a, δ]"""
         output, _ = self.gru(tokens)
         return self.decoder(output)
 

@@ -76,6 +76,12 @@ class LitHFLM(pl.LightningModule):
         self.cfg_train = self.cfg.model.training
         self.model = HFLM(self.cfg.model.network, self.cfg)
 
+        # (a, δ) 정규화 상수 = 실제 데이터 범위 + 여유 (tanh 포화 방지)
+        #   a: 데이터 max 13 + 여유 → 15 (max가 0.87 매핑)
+        #   δ: 데이터 max 0.25(14.4°) + 여유 → 0.35 (max가 0.72 매핑; 1.22는 5배 과대였음)
+        self.A_MAX     = self.cfg.model.get("a_max", 15.0)      # m/s²
+        self.DELTA_MAX = self.cfg.model.get("delta_max", 0.35)  # rad (=20°)
+
         # # Loss functions
         # self.criterion_speed = nn.CrossEntropyLoss() # weight & label smoothing
         # self.criterion_forecast = nn.CrossEntropyLoss(ignore_index=-999)
@@ -124,44 +130,32 @@ class LitHFLM(pl.LightningModule):
             and pred_controls is not None
             and mpc_controls_batch is not None
         ):
-            print("[DEBUG][GT]")
-            print(f"  throttle: mean={mpc_controls_batch[...,0].mean():.3f}, std={mpc_controls_batch[...,0].std():.3f}")
-            print(f"  brake:    mean={mpc_controls_batch[...,1].mean():.3f}, std={mpc_controls_batch[...,1].std():.3f}")
-            print(f"  steer:    mean={mpc_controls_batch[...,2].mean():.4f}, std={mpc_controls_batch[...,2].std():.4f}")
+            print("[DEBUG][GT] (a, δ)")
+            print(f"  a:  mean={mpc_controls_batch[...,0].mean():.3f}, std={mpc_controls_batch[...,0].std():.3f} m/s²")
+            print(f"  δ:  mean={mpc_controls_batch[...,1].mean():.4f}, std={mpc_controls_batch[...,1].std():.4f} rad")
 
         if pred_controls is not None and mpc_controls_batch is not None:
-            # pred: [throttle, brake, steer], gt: [throttle, brake, steer]
-            # throttle/brake: [0,1], steer: [-1,1]
-            pred_throttle = torch.sigmoid(pred_controls[..., 0])
-            pred_brake    = torch.sigmoid(pred_controls[..., 1])
-            pred_steer    = torch.tanh(pred_controls[..., 2])
+            # 타겟 = (a, δ). 스케일 차(a~±13, δ~±1.22) → 정규화해서 학습, tanh로 [-1,1] bound
+            A_MAX, DELTA_MAX = self.A_MAX, self.DELTA_MAX
+            pred_a     = torch.tanh(pred_controls[..., 0])                 # 정규화 예측 [-1,1]
+            pred_delta = torch.tanh(pred_controls[..., 1])
+            gt_a     = (mpc_controls_batch[..., 0] / A_MAX).clamp(-1, 1)   # 정규화 GT
+            gt_delta = (mpc_controls_batch[..., 1] / DELTA_MAX).clamp(-1, 1)
 
-            gt_throttle = mpc_controls_batch[..., 0]
-            gt_brake    = mpc_controls_batch[..., 1]
-            gt_steer    = mpc_controls_batch[..., 2]
+            loss_a     = F.smooth_l1_loss(pred_a,     gt_a)
+            loss_delta = F.smooth_l1_loss(pred_delta, gt_delta)
 
-            loss_throttle = F.smooth_l1_loss(pred_throttle, gt_throttle)
-            loss_brake    = F.smooth_l1_loss(pred_brake,    gt_brake)
-            loss_steer    = F.smooth_l1_loss(pred_steer,    gt_steer)
+            a_weight     = self.cfg.model.get("a_loss_weight",     1.0)
+            delta_weight = self.cfg.model.get("delta_loss_weight", 2.0)   # 조향 더 중요
 
-            throttle_weight = self.cfg.model.get("throttle_loss_weight", 1.0)
-            brake_weight    = self.cfg.model.get("brake_loss_weight",    1.0)
-            steer_weight    = self.cfg.model.get("steer_loss_weight",    2.0)
+            losses["loss_a"]     = loss_a
+            losses["loss_delta"] = loss_delta
 
-            losses["loss_throttle"] = loss_throttle
-            losses["loss_brake"]    = loss_brake
-            losses["loss_steer"]    = loss_steer
-
-            losses["loss_mpc_controls"] = (
-                throttle_weight * loss_throttle +
-                brake_weight    * loss_brake    +
-                steer_weight    * loss_steer
-            )
+            losses["loss_mpc_controls"] = a_weight * loss_a + delta_weight * loss_delta
             if batch_idx == 0 and self.trainer.current_epoch % 5 == 0:
-                print(f"\n[EPOCH {self.current_epoch}] Loss breakdown")
-                print(f"  loss_throttle: {loss_throttle.item():.4f} (×{throttle_weight})")
-                print(f"  loss_brake:    {loss_brake.item():.4f} (×{brake_weight})")
-                print(f"  loss_steer:    {loss_steer.item():.4f} (×{steer_weight})")
+                print(f"\n[EPOCH {self.current_epoch}] Loss breakdown (정규화)")
+                print(f"  loss_a:     {loss_a.item():.4f} (×{a_weight})")
+                print(f"  loss_delta: {loss_delta.item():.4f} (×{delta_weight})")
 
         else: 
             losses["loss_mpc_controls"] = torch.tensor(0.0, device=self.device)
@@ -215,42 +209,31 @@ class LitHFLM(pl.LightningModule):
             mpc_controls_batch = batch.get("mpc_controls", None)
             
             if mpc_controls_batch is not None:
-                pred_throttle = torch.sigmoid(pred_controls[..., 0])
-                pred_brake    = torch.sigmoid(pred_controls[..., 1])
-                pred_steer    = torch.tanh(pred_controls[..., 2])
+                pred_a     = torch.tanh(pred_controls[..., 0])
+                pred_delta = torch.tanh(pred_controls[..., 1])
+                gt_a     = (mpc_controls_batch[..., 0] / self.A_MAX).clamp(-1, 1)
+                gt_delta = (mpc_controls_batch[..., 1] / self.DELTA_MAX).clamp(-1, 1)
 
-                gt_throttle = mpc_controls_batch[..., 0]
-                gt_brake    = mpc_controls_batch[..., 1]
-                gt_steer    = mpc_controls_batch[..., 2]
+                loss_a     = F.smooth_l1_loss(pred_a,     gt_a)
+                loss_delta = F.smooth_l1_loss(pred_delta, gt_delta)
 
-                loss_throttle = F.smooth_l1_loss(pred_throttle, gt_throttle)
-                loss_brake    = F.smooth_l1_loss(pred_brake,    gt_brake)
-                loss_steer    = F.smooth_l1_loss(pred_steer,    gt_steer)
+                a_weight     = self.cfg.model.get("a_loss_weight",     1.0)
+                delta_weight = self.cfg.model.get("delta_loss_weight", 2.0)
 
-                throttle_weight = self.cfg.model.get("throttle_loss_weight", 1.0)
-                brake_weight    = self.cfg.model.get("brake_loss_weight",    1.0)
-                steer_weight    = self.cfg.model.get("steer_loss_weight",    2.0)
+                losses["val_loss_a"]     = loss_a
+                losses["val_loss_delta"] = loss_delta
+                losses["val_loss_mpc_controls"] = a_weight * loss_a + delta_weight * loss_delta
 
-                losses["val_loss_throttle"] = loss_throttle
-                losses["val_loss_brake"]    = loss_brake
-                losses["val_loss_steer"]    = loss_steer
-
-                losses["val_loss_mpc_controls"] = (
-                    throttle_weight * loss_throttle +
-                    brake_weight    * loss_brake    +
-                    steer_weight    * loss_steer
-                )
-        
         # Total loss
         total_loss = losses.get("val_loss_mpc_controls", torch.tensor(0.0))
         losses["val_loss_all"] = total_loss
 
-        # std ratio log
+        # std ratio log (δ 정규화 기준)
         if self.model.use_mpc_controls and pred_controls is not None:
             mpc_controls_batch = batch.get("mpc_controls", None)
             if mpc_controls_batch is not None:
-                losses["val/pred_steer_std"] = torch.tanh(pred_controls[..., 2]).std()
-                losses["val/gt_steer_std"]   = mpc_controls_batch[..., 2].std()
+                losses["val/pred_delta_std"] = torch.tanh(pred_controls[..., 1]).std()
+                losses["val/gt_delta_std"]   = (mpc_controls_batch[..., 1] / self.DELTA_MAX).std()
 
         self.log_dict(losses, on_step=False, on_epoch=True, prog_bar=True)
 

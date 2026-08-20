@@ -307,7 +307,7 @@ def run_mpc_with_npcs_and_viz():
     print("\n⚙️ Initializing MPC Controller...")
     mpc_config = {
         # ── AMG racecar 파라미터 (measure_tire_limits.py, wideMap 실측) ──
-        'wheelbase':       3.0242,
+        'wheelbase':       2.6324,   # CARLA physics_control 실측 (기존 3.0242는 추정값)
         'max_steer_angle': 1.22,
         'horizon':         15,
         'dt':              0.1,
@@ -348,13 +348,13 @@ def run_mpc_with_npcs_and_viz():
     # ego는 progress=0.5 (idx≈772) 에 스폰됨
     # NPC progress 기준: 0.507 ≈ 20m 앞, 0.510 ≈ 30m 앞
     npc_configs = [
-        {
-            'name': 'NPC1',
-            'progress': 0.52,
-            'target_speed': 30.0,
-            'lookahead_base': 8.0,
-            'throttle_gain': 0.7,
-        }
+        # {
+        #     'name': 'NPC1',
+        #     'progress': 0.52,
+        #     'target_speed': 30.0,
+        #     'lookahead_base': 8.0,
+        #     'throttle_gain': 0.7,
+        # }
         # {
         #     'name': 'NPC2',
         #     'progress': 0.61,

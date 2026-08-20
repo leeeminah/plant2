@@ -50,7 +50,7 @@ def main(cfg):
         project=cfg.exp_folder_name,
         name="PlanT_2_" + os.environ.get("CHECKPOINT_ADDON", "") + "_" + str(seed),
         config=OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True),
-        entity="seqdrive",
+        entity="minah19747-kookmin-university",
         save_dir="/workspace/wandb"
     )
 
@@ -70,7 +70,7 @@ def main(cfg):
 
     # Checkpoint callback 수정 (val_loss 기준)
     checkpoint_callback = pl.callbacks.ModelCheckpoint(
-        save_top_k=10,
+        save_top_k=20,
         monitor='val_loss_all',  # ✅ 수정: train → val
         mode='min',
         dirpath=os.path.join(cfg.user.working_dir, "PlanT/checkpoints"),
@@ -84,7 +84,7 @@ def main(cfg):
     # Early stopping 추가
     early_stop_callback = pl.callbacks.EarlyStopping(
         monitor='val_loss_all',
-        patience=10,  # 10 epoch 동안 개선 없으면 중단
+        patience=20,  # 20 epoch 동안 개선 없으면 중단 (best+20까지 학습)
         mode='min',
         verbose=True,
     )
@@ -128,11 +128,14 @@ def main(cfg):
     GPT_model = LitHFLM(cfg=cfg)
 
     # ✅ Callbacks 리스트로 수정
-    callbacks = [checkpoint_callback, early_stop_callback]
+    callbacks = [checkpoint_callback]
+    if not cfg.resume:
+        callbacks.append(early_stop_callback)  # resume 시 EarlyStopping 끔 (Lightning resume+val_loss_all 미가용 크래시 회피, 어차피 max_epochs까지만)
 
     if cfg.gpus > 1:
         replace_sampler_ddp = not cfg.custom_sampler
         trainer = Trainer(
+            logger=wandblogger,   # ✅ wandb 연결
             callbacks=callbacks,  # ✅ 수정
             accelerator="gpu",
             devices=cfg.gpus,
@@ -144,6 +147,7 @@ def main(cfg):
         )
     else:
         trainer = Trainer(
+            logger=wandblogger,   # ✅ wandb 연결 (빠져있었음 → 로깅 안 됐던 원인)
             callbacks=callbacks,  # ✅ 수정
             accelerator="gpu",
             devices=1,

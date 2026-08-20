@@ -211,7 +211,7 @@ class MPCOptimizer:
         for k in range(1, N):
             accel_rate = (U[0, k] - U[0, k - 1]) / self.dt
             delta_rate = (U[1, k] - U[1, k - 1]) / self.dt
-            cost += 1.0  * accel_rate ** 2
+            cost += 0.01  * accel_rate ** 2
             cost += 1.5  * delta_rate ** 2   # 0.13→1.5: 고속 조향 평활화
 
         # Terminal cost
@@ -300,7 +300,22 @@ class MPCOptimizer:
 
         lbx = self.lbx_template.copy()
         ubx = self.ubx_template.copy()
-        self.last_delta_max_deg = np.rad2deg(self.delta_max)  # 로그용 (항상 정적 상한)
+
+        # ── 동적 조향 제약 (속도 의존) — object 컨트롤러와 동일 ──
+        #   δ_max(v) = arctan(ay_max·L / v²)  → 고속일수록 조향 상한 축소 (스핀/오버슈트 방지)
+        n_states = 4 * (N + 1)
+        ego_speed = max(current_state[3], 2.0)
+        delta_max_k0 = self.delta_max
+        for k in range(N):
+            v_k = max(min(ego_speed, ref_traj[3, k]), 2.0)
+            delta_dynamic_max = np.arctan(self.ay_max * self.wheel_base / (v_k ** 2))
+            delta_max_k = min(delta_dynamic_max, self.delta_max)
+            idx = n_states + k * 2 + 1
+            lbx[idx] = -delta_max_k
+            ubx[idx] =  delta_max_k
+            if k == 0:
+                delta_max_k0 = delta_max_k
+        self.last_delta_max_deg = np.rad2deg(delta_max_k0)  # 로그용 (k=0 동적 상한)
 
         # Shifted warm start: 이전 해를 한 스텝 밀어서 초기값으로 사용
         if self.prev_solution is not None:
@@ -308,6 +323,9 @@ class MPCOptimizer:
             U_prev = self.prev_solution['U']
             X0 = np.hstack([X_prev[:, 1:], X_prev[:, -1:]])
             U0 = np.hstack([U_prev[:, 1:], U_prev[:, -1:]])
+            X0[:, 0] = current_state
+            # oscillation 방지: 첫 번째 control은 이전에 실제 적용한 값으로 초기화
+            U0[:, 0] = U_prev[:, 0]
         else:
             X0 = ref_traj.copy()
             X0[:, 0] = current_state
@@ -345,22 +363,12 @@ class MPCOptimizer:
         ))
 
         try:
-            if self.prev_solution is not None:
-                sol = self.solver(
-                    x0=x0,
-                    lam_x0=self.prev_solution['lam_x'],
-                    lam_g0=self.prev_solution['lam_g'],
-                    lbx=lbx, ubx=ubx,
-                    lbg=self.lbg, ubg=self.ubg,
-                    p=p_val
-                )
-            else:
-                sol = self.solver(
-                    x0=x0,
-                    lbx=lbx, ubx=ubx,
-                    lbg=self.lbg, ubg=self.ubg,
-                    p=p_val
-                )
+            sol = self.solver(
+                x0=x0,
+                lbx=lbx, ubx=ubx,
+                lbg=self.lbg, ubg=self.ubg,
+                p=p_val
+            )
 
             Z = sol['x'].full().flatten()
             n_states_total = 4 * (N + 1)
@@ -542,6 +550,13 @@ class MPCRaceController:
 
         self.velocity_scale = config.get('velocity_scale', 0.5)
         self.raceline_ds    = config.get('raceline_ds', 2.0)
+        # 코너 속도 안전계수: v_safe = √(ay_max/κ)·factor 로 pkl 속도를 캡.
+        #   1.0 → v_safe가 pkl보다 커서 사실상 pkl 속도 그대로 사용 (레이스라인 신뢰)
+        #   <1.0 → 코너를 더 보수적으로 (미끄러지면 낮춤)
+        self.corner_speed_factor = config.get('corner_speed_factor', 1.0)
+        # 브레이크 shaping 지수: brake = (|명령감속|/|a_min|)^p
+        #   1.0 → 선형, 0.5 → 제곱근(작은 감속에도 더 세게 제동, 코너 진입 제동 강화)
+        self.brake_power = config.get('brake_power', 1.0)
         self.prev_delta_cmd = 0.0   # 조향 변화율 제한용
 
         print("MPC Controller initialized (MORAI-style)")
@@ -592,18 +607,30 @@ class MPCRaceController:
             dy = lookahead_wps[i]['y'] - lookahead_wps[i - 1]['y']
             s_cumul[i] = s_cumul[i - 1] + np.sqrt(dx ** 2 + dy ** 2)
 
-        # ── 2. pkl ref_velocity 직접 사용 ──
-        wp_vel = np.array([
-            np.clip(lookahead_wps[i]['velocity'] * self.velocity_scale,
-                    self.optimizer.v_min, self.optimizer.v_max)
-            for i in range(n_wps)
-        ])
+        # ── 2. 곡률 기반 안전속도 캡 + velocity_scale (object 컨트롤러와 동일) ──
+        #   코너 웨이포인트 속도를 v_safe = √(ay_max/κ)·0.7 로 눌러 코너 진입 전 감속 유도
+        wp_vel = np.zeros(n_wps)
+        for i in range(n_wps):
+            kappa = abs(lookahead_wps[i]['curvature'])
+            if kappa > 1e-4:
+                v_safe = np.sqrt(self.optimizer.ay_max / kappa) * self.corner_speed_factor
+                wp_vel[i] = min(lookahead_wps[i]['velocity'], v_safe)
+            else:
+                wp_vel[i] = lookahead_wps[i]['velocity']
+        # object 컨트롤러와 동일: 자유주행 시 boost=1.0 (velocity_scale은 미사용 dead config).
+        #   ※ 회피 컨트롤러에서만 boost가 0.3/0.6으로 낮아져 감속 — race엔 장애물 없으므로 1.0 고정.
+        velocity_boost = 1.0
+        wp_vel = wp_vel * velocity_boost
+        wp_vel = np.clip(wp_vel, self.optimizer.v_min, self.optimizer.v_max)
 
-        # # ── 3. backward smoothing: 감속 전파 ──
-        # for i in range(n_wps - 2, -1, -1): #뒤에서
-        #     ds_i = max(s_cumul[i + 1] - s_cumul[i], 0.01)
-        #     dt_i = ds_i / max(wp_vel[i + 1], 1.0)
-        #     wp_vel[i] = min(wp_vel[i], wp_vel[i + 1] + self.a_max * 0.5 * dt_i)
+        # ── 3. Forward smoothing (가속 제한) — object 컨트롤러와 동일 ──
+        #   첫 ref를 현재 속도로 클램프 → 저속에서 목표속도가 튀어 급가속/쏠림 나는 것 방지.
+        #   이후 거리기반 v²=v0²+2·a·ds 로 도달 가능한 속도만 허용.
+        wp_vel[0] = min(wp_vel[0], max(current_velocity, self.optimizer.v_min))
+        for i in range(1, n_wps):
+            ds_i = max(s_cumul[i] - s_cumul[i - 1], 0.01)
+            v_reachable = np.sqrt(wp_vel[i - 1] ** 2 + 2.0 * self.a_max * ds_i)
+            wp_vel[i] = min(wp_vel[i], v_reachable)
 
         # ── 4. 속도 적분으로 s_k 계산 + heading unwrap ──
         ref_traj = np.zeros((4, N + 1))
@@ -632,14 +659,7 @@ class MPCRaceController:
             ref_traj[3, k] = wp_vel[wp_idx]
 
             if k < N:
-                # 현재 속도 기준으로 가속 가능한 범위만큼만 전진
-                # → 실제 차량이 도달 가능한 위치를 참조해 코너가 호라이즌 안에 들어옴
-                v_reachable = current_velocity + self.a_max * k * dt
-                s_k += min(ref_traj[3, k], v_reachable) * dt
-
-        # ── 5. v_floor: 정지 방지용 최솟값만 유지 ──
-        for k in range(N + 1):
-            ref_traj[3, k] = max(ref_traj[3, k], 2.0)
+                s_k += ref_traj[3, k] * dt
 
         return ref_traj
 
@@ -679,7 +699,7 @@ class MPCRaceController:
             else:
                 control.throttle = 0.0
                 brake_linear     = np.clip(-acceleration / abs(self.a_min), 0.0, 1.0)
-                control.brake    = float(brake_linear ** 0.5)
+                control.brake    = float(brake_linear ** self.brake_power)
 
             return control, acceleration, delta_fb, kappa_ff, delta_cmd, ref_traj
 
@@ -744,9 +764,9 @@ def run_town04_racing():
     settings = world.get_settings()
     original_settings = settings
     settings.synchronous_mode = True
-    settings.fixed_delta_seconds = 0.05  # 20 Hz
+    settings.fixed_delta_seconds = 0.1  # 10 Hz (collect과 동기화)
     world.apply_settings(settings)
-    print("✅ Synchronous mode enabled (20 Hz)")
+    print("✅ Synchronous mode enabled (10 Hz)")
 
     # ✅ Profiling 변수
     mpc_times    = []
@@ -755,8 +775,8 @@ def run_town04_racing():
 
     # ==================== Load raceline ====================
     raceline, metadata = load_raceline(
-        'routes/track01_centerline_mincurv7_a6.pkl',
-        v_max=60.0,   # 실측 최고속(53 m/s) 이상으로 여유 마진 → 풀 가속 유지
+        'routes/track01_centerline_mincurv7.pkl',
+        v_max=70.0,   # 실측 최고속(53 m/s) 이상으로 여유 마진 → 풀 가속 유지 (collect과 일치)
     )
 
     # ==================== Spawn vehicle ====================
@@ -765,13 +785,19 @@ def run_town04_racing():
     vehicle_bp.set_attribute('role_name', 'hero')  # manual_control.py 뷰어 연동
 
     # raceline 기반 스폰 (하늘에서 떨어지는 문제 방지)
-    world_map = world.get_map()
+    # get_map()은 OpenDRIVE 파싱 실패로 죽을 수 있음 → 실패 시 넉넉한 높이로 스폰 후 착지 대기.
+    # 주행은 pkl 레이스라인만 쓰므로 get_map 없어도 됨.
     spawn_idx = int(0.5 * len(raceline))
     wp0 = raceline[spawn_idx]
-    road_wp = world_map.get_waypoint(
-        carla.Location(x=wp0['x'], y=wp0['y'], z=0.0), project_to_road=True
-    )
-    spawn_z = road_wp.transform.location.z + 0.3 if road_wp else 0.3
+    spawn_z = 1.0
+    try:
+        road_wp = world.get_map().get_waypoint(
+            carla.Location(x=wp0['x'], y=wp0['y'], z=0.0), project_to_road=True
+        )
+        if road_wp:
+            spawn_z = road_wp.transform.location.z + 0.3
+    except Exception as e:
+        print(f"⚠️ get_map 실패 → 높이 {spawn_z}m로 스폰 후 착지 대기: {e}")
     spawn_transform = carla.Transform(
         carla.Location(x=wp0['x'], y=wp0['y'], z=spawn_z),
         carla.Rotation(yaw=np.rad2deg(wp0['yaw']))
@@ -796,41 +822,45 @@ def run_town04_racing():
     print(f"  Z after settle: {vehicle.get_location().z:.2f}m  ✅\n")
 
     # Spectator (manual_control.py 뷰어로 대체)
-    # spectator = world.get_spectator()
+    spectator = world.get_spectator()
 
     # ==================== MPC Config ====================
     mpc_config = {
-        # ── AMG racecar 파라미터 (measure_tire_limits.py, wideMap 실측) ──
-        'wheelbase':       3.0242,   # AMG racecar 추정값
-        'max_steer_angle': 1.22,   # CARLA steer=1.0 → ~70°
-        'horizon':         20,
-        'dt':              0.05,
-        'Q':               [0.5, 0.5, 5.0, 1.0],
-        'R':               [0.04, 13.0],
-        'Qf':              [0.5,  0.5,  5.0, 1.0],
-        # ── 실측값 (wideMap, AMG racecar) ──
+        # ── with_nps_track_v2 (배포 컨트롤러, 픽스)와 완전 동기화 ──
+        'wheelbase':       2.6324,   # CARLA physics_control 실측 (기존 3.0242는 추정값)
+        'max_steer_angle': 1.22,
+        'horizon':         15,
+        'dt':              0.1,
+        'Q':               [30.0, 30.0, 1.0, 10.0],
+        'R':               [0.04, 1.0],   # 조향 크기 페널티 ↓ (코너 컷 방지, 라인 추종↑)
+        'Qf':              [1.5, 1.5, 0.1, 10.0],
         'a_min':          -20.0,   # 실측 제동 -25.64 → 보수적 -20.0
         'a_max':           13.0,   # 실측 가속 12.97
         'ay_max':          20.0,   # 실측 횡가속 피크 19.96 (80~100 km/h)
         'v_min':            0.0,
-        'v_max':           60.0,   # 실측 최고속 191.6 km/h = 53.2 m/s
-        'discount_rate':    0.98,
-        'velocity_scale':   1.00,
+        'v_max':           70.0,
+        'discount_rate':    0.82,
+        'velocity_scale':   1.50,
+        'corner_speed_factor': 1.0,   # 1.0=pkl 속도 그대로, <1.0=코너 더 보수적
         'raceline_ds':      2.0,
         'target_laps':      2,
         'lateral_limit':    6.0,
-        'lateral_penalty':  1500.0,
-        # ── Friction circle (wideMap 실측 기반) ──
-        'a_lat_max':        20.0,   # 실측 횡가속 피크 19.96 m/s²
-        'friction_penalty': 100.0,
+        'lateral_penalty':  0.0,
+        'a_lat_max':        20.0,   # friction circle
+        'friction_penalty': 1000.0,
         'centerline_file':  'routes/track01_centerline.pkl',
-        'mass':             2380.0,  # AMG racecar 추정값 (Tesla Model 3: 1845)
+        'mass':             2380.0,
+        'enable_obstacles': True,
+        'max_obstacles':    2,      # ⚠️ race와 동일하게 2 (3-NPC 시나리오 주의: 아래 설명)
+        'safety_margin':    2.0,
+        'avoidance_mode':   'offset',
+        'obstacle_penalty': 1000.0,
     }
 
     mpc      = MPCRaceController(vehicle, raceline, config=mpc_config)
     lookahead = 50   # 50→120: 240m 참조, 고속 감속 거리 충분히 커버
 
-    dt        = 0.05  # 20 Hz
+    dt        = 0.1  # 10 Hz (collect과 동기화)
     last_tick = time.time()
     step      = 0
     drive_log   = []
@@ -916,7 +946,9 @@ def run_town04_racing():
                 'ref_y':         float(ref_traj[1, 0]),
                 # 속도
                 'speed_kmh':     float(speed * 3.6),
-                'ref_vel_kmh':   float(ref_traj[3, 0] * 3.6),
+                'ref_vel_kmh':   float(ref_traj[3, 0] * 3.6),          # k=0 (현재속도로 클램프됨)
+                'ref_vel_pkl_kmh':  float(lookahead_waypoints[0]['velocity'] * 3.6),  # 현재 지점 pkl 목표
+                'ref_vel_ahead_kmh': float(ref_traj[3, -1] * 3.6),     # 호라이즌 끝(1.5s 앞) 목표
                 # 제어
                 'delta_deg':     float(np.rad2deg(delta_cmd)),
                 # 가속도 & friction circle
@@ -934,15 +966,15 @@ def run_town04_racing():
                 break
 
             # Spectator (manual_control.py pygame 뷰어로 대체)
-            # ego_transform = vehicle.get_transform()
-            # ego_yaw       = np.deg2rad(ego_transform.rotation.yaw)
-            # camera_x = ego_transform.location.x - 10.0 * np.cos(ego_yaw)
-            # camera_y = ego_transform.location.y - 10.0 * np.sin(ego_yaw)
-            # camera_z = ego_transform.location.z + 5.0
-            # spectator.set_transform(carla.Transform(
-            #     carla.Location(x=camera_x, y=camera_y, z=camera_z),
-            #     carla.Rotation(pitch=-15, yaw=ego_transform.rotation.yaw)
-            # ))
+            ego_transform = vehicle.get_transform()
+            ego_yaw       = np.deg2rad(ego_transform.rotation.yaw)
+            camera_x = ego_transform.location.x - 10.0 * np.cos(ego_yaw)
+            camera_y = ego_transform.location.y - 10.0 * np.sin(ego_yaw)
+            camera_z = ego_transform.location.z + 5.0
+            spectator.set_transform(carla.Transform(
+                carla.Location(x=camera_x, y=camera_y, z=camera_z),
+                carla.Rotation(pitch=-15, yaw=ego_transform.rotation.yaw)
+            ))
 
             # ==================== Logging ====================
             if step % 10 == 0:
@@ -958,7 +990,8 @@ def run_town04_racing():
                       f"ref=({ref_traj[0,0]:.1f},{ref_traj[1,0]:.1f}) "
                       f"err={lat_err:.1f}m | "
                       f"Speed: {speed*3.6:5.1f} km/h | "
-                      f"RefVel: {ref_traj[3,0]*3.6:5.1f} km/h | "
+                      f"RefVel(pkl): {lookahead_waypoints[0]['velocity']*3.6:5.1f} km/h | "
+                      f"RefVel→(1.5s): {ref_traj[3,-1]*3.6:5.1f} km/h | "
                       f"Acc: {accel:+5.2f} m/s² | "
                       f"δ: {np.rad2deg(delta_cmd):+6.1f}° | "
                       f"FC: {fc_usage:.2f}{fc_warn}")

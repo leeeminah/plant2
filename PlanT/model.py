@@ -91,6 +91,12 @@ class HFLM(nn.Module):
         if self.input_ego_speed:
             self.ego_speed_emb = nn.Linear(1, self.n_embd)
 
+        # ── Frenet 오차상태 [e1, e2] 입력 (현재값 1토큰; horizon 아님) ──
+        #   input_frenet=False(기본)면 아래 전부 비활성 → 기존 동작과 동일
+        self.input_frenet = self.config_all.model.training.get("input_frenet", False)
+        if self.input_frenet:
+            self.frenet_emb = nn.Linear(2, self.n_embd)   # [e1(횡오차), e2(헤딩오차)] → 임베딩
+
         # # decoder head forecasting
         self.heads = nn.ModuleList(
             [
@@ -228,6 +234,12 @@ class HFLM(nn.Module):
             ego_speed_tok = self.ego_speed_emb(batch["input_ego_speed"][:, None]) # Linear input needs to be (10, 1)
             ego_speed_tok = ego_speed_tok[:, None] # Add dim for cat
             embedding = torch.cat((ego_speed_tok, embedding), dim=1)
+            remove_idxs += 1
+
+        # Add Frenet [e1, e2] (현재 오차상태, 1토큰):
+        if self.input_frenet:
+            frenet_tok = self.frenet_emb(batch["frenet"])[:, None]  # (B,2)→(B,n_embd)→(B,1,n_embd)
+            embedding = torch.cat((frenet_tok, embedding), dim=1)
             remove_idxs += 1
 
         if self.input_bev:

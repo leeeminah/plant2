@@ -1,9 +1,16 @@
 name: PlanT
 
 use_mpc_controls : True
+
+# [a, δ] 정규화 상수 (라벨 gt/MAX → clamp → tanh). 데이터 분포 기반:
+#   a  max=13 < 15 (헤드룸 OK, clamp 0%)
+#   δ  max=21°=0.37rad → 0.40(23°)로 상향해 최댓값 포화·clamp(0.01%) 제거
+a_max: 15.0
+delta_max: 0.40
+
 # [a, δ] per-dimension weights
 a_loss_weight: 1.0
-delta_loss_weight: 20.0  # delta(δ) 조향각 가중치 — 단위 차이 보정
+delta_loss_weight: 3.0   # 정규화 개선(0.35)으로 20→3 (a와 std 균형)
 # KIST 3-phase loss weights
 inter_loss_weight: 0.5   # Intermediate head (Phase-1 중간 헤드 [a, δ] )
 traj_loss_weight:  1.0   # Kinematic trajectory (x,y) — object 일관데이터라 살림 (0608식, drift↓)
@@ -15,7 +22,7 @@ waypoints:
   representation: waypoints
   generator: singlegru
   path_len:  0
-  wps_len: 15
+  wps_len: 20   # MPC horizon N=20 상속 (제어 시퀀스 전체)
 
   bins_speed: 8
 
@@ -28,20 +35,22 @@ training:
   range: 50  
   range_factor_front: 2
   input_ego_speed: True
-  input_target_speed: True
+  input_frenet: True        # ablation: Frenet 오차상태 [e1,e2] 토큰 (route-only vs +Frenet). True시 v2 데이터셋(e2 로깅) 필요
+  input_target_speed: True   # ablation: v_ref 제거 (route 150m로 코너 예측 대체)
+  input_route_vref: True     # route 각 point에 목표속도 붙임 [x,y,v_ref] (route_emb Linear2→3). ablation: False=[x,y]만
   input_bev: False
   input_static_cars: False
   filter_routes: False
 
-  max_epochs: 100   # 0608과 동일 (early stop patience=10이라 best+10에서 멈춤, ~ep45)
-  batch_size: 512
+  max_epochs: 50   # 0608과 동일 (early stop patience=10이라 best+10에서 멈춤, ~ep45)
+  batch_size: 1024
   learning_rate: 0.0002 # 2e-4
   betas: [0.9, 0.95]
   grad_norm_clip: 1.0
   weight_decay: 0.01 # only applied on matmul weights
 
   log_path: log/
-  num_workers: 8 # for DataLoader
+  num_workers: 16 # for DataLoader
   seq_len: 6   # cur_idx=seq_len-1 (유지; hist 미사용이라 과거프레임은 로드만)
   hist_len: 0  # 0=hist 제거: dt-robust + "최근움직임 복사" shortcut 제거 → NPC 의존 강제
   augment: False

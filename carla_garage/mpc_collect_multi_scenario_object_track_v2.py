@@ -846,7 +846,7 @@ class PlanTDataCollector:
         
         mpc_config = {
             # ── with_nps_track_v2 (배포 컨트롤러, 픽스)와 완전 동기화 ──
-            'wheelbase':       3.0242,
+            'wheelbase':       2.6324,   # CARLA physics_control 실측 (기존 3.0242는 추정값)
             'max_steer_angle': 1.22,
             'horizon':         15,
             'dt':              0.1,

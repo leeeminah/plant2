@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+collect_frenet.py — Frenet expert 데이터 수집 (방식2)
+================================================================================
+동결한 AMG Frenet 컨트롤러(step())를 엔진으로 그대로 쓰고,
+옛 수집코드에서 ScenarioGenerator(교란 출발) + QualityChecker(feasible&on-track 필터)
++ CollisionSensor 만 이식. 라벨(mpc_gt) 포맷은 옛 것과 동일 → BERT 호환.
+
+저장: PlanT 포맷  save_dir/route_XXXX/{measurements,boxes,mpc_gt}/{frame:04d}.json.gz
+사용:  python collect_frenet.py --out mpc_frenet_dataset --scenarios 50
+================================================================================
+"""
+import sys, gzip, json, time, argparse
+from pathlib import Path
+import numpy as np
+import carla
+
+import mpc_race_controller_track_AMG as AMG
+from mpc_collect_multi_scenario_track import ScenarioGenerator, QualityChecker, CollisionSensor
+
+RACELINE = 'routes/track01_centerline_mincurv_latest_ggv17.pkl'
+SPAWN_XY = (-300.5, 73.6)
+
+# ── 동결 expert config (gate ①②③④ 통과 스냅샷) + 수집용 visualize=False ──
+FROZEN_CONFIG = {                # gate ①②③④ 통과 스냅샷 (동결)
+    'wheelbase': 2.6324, 'max_steer_angle': 1.22,
+    'horizon': 20, 'dt': 0.1, 'v_min': 0.0, 'v_max': 60.0,
+    'a_min': -13.0, 'a_max': 13.0, 'ay_max': 20.6,
+    'd_left': 5.7, 'd_right': 5.7, 'margin': 0.5,          # 차체 버퍼
+    'boundary_pkl': 'routes/track01_boundary_only.pkl', 'boundary_mode': 'hard',
+    'vref_margin': 1.0, 'vref_scale': 1.0,
+    'q_e1': 25.0, 'q_e2': 10.0, 'q_v': 0.1,                # q_e1↑=드리프트↓(라인추종), q_v↓
+    'rd_a': 0.1, 'r_delta': 20.0, 'rd_delta': 2000.0,
+    'target_laps': 1,
+    'visualize': False,          # 수집: matplotlib 창 없음
+}
+
+
+def build_mpc_gt(mpc, control, ref_traj, accel, delta):
+    """AMG step() 후 컨트롤러 상태 → BERT 라벨. 학습 타겟 = (a, δ).
+
+    infeasible이면 실제 적용된 fallback (a,δ)를 라벨로 저장(fallback-fill):
+    δ=직전 성공해(funnel 만족)·a=감속 → 제약만족 제어라 유효 라벨.
+    """
+    N = mpc.frenet_mpc.N; nX = 4 * (N + 1)
+    px, py = mpc.pred_xy
+    if not mpc.last_solve_ok:
+        return {
+            'trajectory':     np.stack([px, py], axis=1).tolist(),
+            'target_speed':   float(ref_traj[3, 0]),
+            'acceleration':   float(accel),           # 적용된 fallback a
+            'delta':          float(delta),           # 적용된 fallback δ (last_good, funnel만족)
+            'throttle':       float(control.throttle),
+            'brake':          float(control.brake),
+            'steer':          float(control.steer),
+            'feasible':       False, 'fallback': True,
+            'horizon_length': N,
+        }
+    z = mpc.frenet_mpc.prev_solution
+    U = z[nX:].reshape(2, N, order='F')
+    X = z[:nX].reshape(4, N + 1, order='F')
+    return {
+        'trajectory':      np.stack([px, py], axis=1).tolist(),
+        'accelerations':   U[0, :].tolist(),
+        'deltas':          U[1, :].tolist(),          # [a, δ] 형식 (δ rad)
+        'velocities':      X[3, :].tolist(),
+        'target_speed':    float(ref_traj[3, 0]),
+        'acceleration':    float(U[0, 0]),            # ← 학습 타겟 a
+        'delta':           float(U[1, 0]),            # ← 학습 타겟 δ (rad)
+        'throttle':        float(control.throttle),
+        'brake':           float(control.brake),
+        'steer':           float(control.steer),
+        'feasible':        True,
+        'horizon_length':  N,
+    }
+
+
+def spawn_xy(scenario, raceline):
+    """시나리오 → 스폰 (x, y) (raceline wp + lateral 법선offset)."""
+    wp = raceline[scenario['start_idx'] % len(raceline)]
+    perp = wp['yaw'] + np.pi / 2
+    return (wp['x'] + scenario['lateral_offset'] * np.cos(perp),
+            wp['y'] + scenario['lateral_offset'] * np.sin(perp))
+
+
+def spawn_transform(scenario, raceline, spawn_z):
+    """시나리오(start_idx, lateral/yaw offset) → carla.Transform."""
+    wp = raceline[scenario['start_idx'] % len(raceline)]
+    base_yaw = wp['yaw']
+    x, y = spawn_xy(scenario, raceline)
+    yaw = np.arctan2(np.sin(base_yaw + scenario['yaw_offset']),
+                     np.cos(base_yaw + scenario['yaw_offset']))
+    return carla.Transform(carla.Location(x=x, y=y, z=spawn_z),
+                           carla.Rotation(yaw=np.rad2deg(yaw)))
+
+
+def generate_wide_scenarios(raceline, dL, dR, n, base_idx, half_width,
+                            safety=0.2, lat_max=3.0, pos_jitter=20, seed=0):
+    """원래 스폰 위치(base_idx) 부근에서 Left/Right lateral을 넓게 (body-in-track).
+
+    lateral = 그 위치 feasible 범위 [-Rf, +Lf] 를 넓게 커버 (우벽 가까우면 우측은 자동으로 좁음).
+    pos_jitter = base_idx ±N waypoint 소폭 위치 다양화(옛 Forward/Backward와 동일 취지).
+    """
+    rng = np.random.default_rng(seed)
+    N = len(raceline)
+    i0 = base_idx % N
+    # 부호 규약(컨트롤러 frenet 기준, 검증됨): +lat=좌벽(dL,넓음), -lat=우벽(dR,좁음). e1≈lat
+    Lf = min(max(dL[i0] - half_width - safety, 0.0), lat_max)   # +lat 최대 (좌벽, 넓음)
+    Rf = min(max(dR[i0] - half_width - safety, 0.0), lat_max)   # -lat 최대 (우벽, 좁음)
+    lat_grid = np.linspace(-Rf, Lf, n)                         # -우 ~ +좌
+    scs = []
+    for k in range(n):
+        idx = int((i0 + rng.integers(-pos_jitter, pos_jitter + 1)) % N)
+        Lf2 = min(max(dL[idx] - half_width - safety, 0.0), lat_max)
+        Rf2 = min(max(dR[idx] - half_width - safety, 0.0), lat_max)
+        lat = float(np.clip(lat_grid[k], -Rf2, Lf2))           # jitter 위치 feasible로 재클립
+        side = 'L' if lat > 0.05 else ('R' if lat < -0.05 else 'C')  # +=좌벽, -=우벽
+        scs.append({'start_idx': idx, 'lateral_offset': lat, 'yaw_offset': 0.0,  # yaw 변화 없음
+                    'use_base_spawn': False,
+                    'description': f'{side}{abs(lat):.1f}_i{idx}'})
+    return scs
+
+
+def ground_z(world, x, y):
+    """raycast 지면 z (실패시 폴백)."""
+    try:
+        pts = world.cast_ray(carla.Location(x, y, 50), carla.Location(x, y, -10))
+        gz = [p.location.z for p in pts]
+        return max(gz) + 0.5 if gz else 1.0
+    except Exception:
+        return 1.0
+
+
+def run_scenario(world, vehicle_bp, raceline, scenario, save_dir, route_name,
+                 fc_drop=1.0, max_steps=4000, max_consec=30,
+                 dL=None, dR=None, half_width=1.0, body_tol=0.0, realtime=True):
+    """한 시나리오 주행 → valid 프레임만 PlanT 포맷 저장. return (saved, summary)."""
+    sx, sy = spawn_xy(scenario, raceline)        # 실제 스폰 위치서 지면 z (분산 스폰 고도 대응)
+    z = ground_z(world, sx, sy)
+    tf = spawn_transform(scenario, raceline, z)
+    vehicle = world.try_spawn_actor(vehicle_bp, tf)
+    if vehicle is None:
+        tf.location.z += 2.0; vehicle = world.try_spawn_actor(vehicle_bp, tf)
+    if vehicle is None:
+        print(f"  ❌ spawn 실패: {scenario['description']}"); return 0, None
+
+    coll = CollisionSensor(world, vehicle)
+    mpc = AMG.MPCRaceController(vehicle, raceline, config=dict(FROZEN_CONFIG))
+    qc = QualityChecker(off_track_threshold=10.0, min_success_rate=0.7)
+    spectator = world.get_spectator()        # 체이스캠 (expert와 동일)
+    route_dir = Path(save_dir) / route_name
+    if route_dir.exists():                   # 이전 run 잔여 프레임 제거 (섞임 방지)
+        import shutil; shutil.rmtree(route_dir)
+    for w in range(30): world.tick()         # 착지 대기 (v2와 동일 30틱)
+    if hasattr(coll, 'reset'): coll.reset()  # 착지 중 충돌 무시
+
+    # ── tracker prime: mid-track 스폰(idx≈394) 첫 forward_diff 튐 제거 → 온전한 1랩 ──
+    _et = vehicle.get_transform()
+    mpc.get_lookahead_waypoints(_et.location,
+                                current_heading=np.deg2rad(_et.rotation.yaw), lookahead=100)
+    mpc.tracker.total_traveled = 0
+    mpc.tracker.lap_count = 0
+
+    dt = FROZEN_CONFIG['dt']; last_time = time.time()   # 실시간 페이싱 (expert와 동일)
+    saved = 0; n_infeas = 0; n_fc = 0; n_body = 0; consec = 0; steps_done = 0
+    try:
+        for step in range(max_steps):
+            steps_done = step + 1
+            # ── 실시간 동기화 (expert/v2와 동일). --fast면 생략(sync라 데이터 동일, 화면만 빨라짐) ──
+            if realtime:
+                now = time.time(); elapsed = now - last_time
+                if elapsed < dt:
+                    time.sleep(dt - elapsed)
+                last_time = time.time()
+
+            world.tick()
+            et = vehicle.get_transform(); loc = et.location
+            heading = np.deg2rad(et.rotation.yaw)
+            wps, ridx = mpc.get_lookahead_waypoints(loc, current_heading=heading, lookahead=100)
+            control, accel, dfb, kff, dcmd, ref_traj = mpc.step(wps)
+            vehicle.apply_control(control)          # infeasible여도 fallback control 적용
+
+            # ── 체이스캠 (expert와 동일: 10m 뒤·5m 위·pitch-15°) ──
+            et_s = vehicle.get_transform(); yaw_s = np.deg2rad(et_s.rotation.yaw)
+            spectator.set_transform(carla.Transform(
+                carla.Location(x=et_s.location.x - 10.0 * np.cos(yaw_s),
+                               y=et_s.location.y - 10.0 * np.sin(yaw_s),
+                               z=et_s.location.z + 5.0),
+                carla.Rotation(pitch=-15, yaw=et_s.rotation.yaw)))
+
+            # ── 랩 완주 = 시나리오 종료 (참조코드와 동일: tracker.lap_count 기준) ──
+            if mpc.is_finished():
+                print(f"    🏁 랩 완주 @{step} — 저장 {saved}프레임"); break
+
+            mpc_gt = build_mpc_gt(mpc, control, ref_traj, accel, dcmd)  # accel,δ(=delta_cmd) 적용값
+            # 트랙거리(gross off-track용): 최근접 raceline 거리
+            e1 = float(mpc.last_frenet[1]); route_dist = abs(e1)
+            # FC(결합그립): 차량 가속도 → 종/횡 투영 (오염 프레임 필터용)
+            acc = vehicle.get_acceleration(); hd = np.deg2rad(vehicle.get_transform().rotation.yaw)
+            ax_m = np.cos(hd) * acc.x + np.sin(hd) * acc.y
+            ay_m = -np.sin(hd) * acc.x + np.cos(hd) * acc.y
+            fc = float(np.hypot(ax_m / 22.0, ay_m / 20.6))   # 제동22·횡20.6 기준
+
+            # ── hard-fail (실제 실패)만 중단 ──
+            if coll.has_collision():
+                print(f"    중단@{step} (collision)"); break
+            if route_dist > qc.off_track_threshold:
+                print(f"    중단@{step} (off_track e1={route_dist:.1f}m)"); break
+
+            # ── 주행 안전 중단만: 연속 infeasible(stuck/스핀). 데이터 필터 아님 ──
+            if not mpc.last_solve_ok:
+                n_infeas += 1; consec += 1
+                if consec > max_consec:
+                    print(f"    중단@{step} (연속 infeasible {consec}) — stuck"); break
+            else:
+                consec = 0
+
+            # ── 진단값 계산 (저장은 전부. 정리는 validation --delete 후처리가 담당) ──
+            over = 0.0
+            if dL is not None:
+                nidx = ridx % len(raceline)
+                over = max((e1 + half_width) - dL[nidx], (-e1 + half_width) - dR[nidx])
+            if fc > 1.0:  n_fc += 1
+            if over > 0.0: n_body += 1
+
+            # ── 저장 (PlanT) — raw 전부 저장, 후처리 판단용 필드 포함 ──
+            et = vehicle.get_transform(); ev = vehicle.get_velocity()
+            meas = {
+                'ego_matrix': et.get_matrix(),
+                'pos_global': [et.location.x, et.location.y, et.location.z],
+                'theta': np.deg2rad(et.rotation.yaw),
+                'speed': float(np.hypot(ev.x, ev.y)),
+                'target_speed': mpc_gt.get('target_speed', 0.0),
+                'route': [[w['x'], w['y']] for w in wps],
+                'mpc_gt': mpc_gt,
+                'scenario': scenario['description'],       # 검증 라벨용
+                'lateral_offset': float(scenario['lateral_offset']),
+                'yaw_offset': float(scenario['yaw_offset']),
+                'feasible': bool(mpc.last_solve_ok),       # 후처리: infeasible 삭제
+                'solve_status': getattr(mpc.frenet_mpc, 'last_status', '?'),  # IPOPT 상태 진단
+
+                'fc': fc, 'ax_meas': float(ax_m), 'ay_meas': float(ay_m),  # 후처리: FC>1 삭제
+                # 정확한 트랙이탈 판정용 (컨트롤러 arc-length e1 + 그 지점 경계)
+                'e1': e1,
+                'd_left':  float(dL[nidx]) if dL is not None else None,
+                'd_right': float(dR[nidx]) if dL is not None else None,
+                'body_over': float(over),                  # 차체가 벽 넘은 양(음수=여유)
+                # ── PlanT 로더 필수 필드 (dataset_race.py가 무조건 읽음) ──
+                'brake': float(control.brake),             # line393: brake면 target_speed=0
+                'route_original': [[w['x'], w['y']] for w in wps],  # line406: 기준경로(global)
+                'speed_limit': 120.0,                      # line397: speed_cats{50,80,100,120} — 레이싱 무관 상수
+                'augmentation_translation': 0.0,           # line402: 증강 안 씀(교란 스폰으로 대체)
+                'augmentation_rotation': 0.0,              # line403
+            }
+            for sub, obj in [('measurements', meas), ('mpc_gt', mpc_gt), ('boxes', [])]:
+                fp = route_dir / sub / f'{saved:04d}.json.gz'
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                with gzip.open(fp, 'wt', encoding='utf-8') as f:
+                    json.dump(obj, f)
+            saved += 1
+    finally:
+        coll.destroy(); vehicle.destroy()
+    summ = {'saved': saved, 'infeasible': n_infeas, 'fc_dropped': n_fc,
+            'body_dropped': n_body, 'steps': steps_done,
+            'infeas_pct': (n_infeas / steps_done * 100) if steps_done else 0.0}
+    return saved, summ
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--out', default='mpc_frenet_dataset')
+    ap.add_argument('--scenarios', type=int, default=50)
+    ap.add_argument('--port', type=int, default=3000)
+    ap.add_argument('--fc_drop', type=float, default=1.0, help='FC>이 값 프레임 저장 스킵(오염필터). 0=off')
+    ap.add_argument('--half_width', type=float, default=1.0, help='반차폭 — 차체 트랙이탈 프레임 저장 스킵')
+    ap.add_argument('--wide', action='store_true', default=True,
+                    help='원래 스폰위치서 lateral 트랙폭 전체로 넓게. --no-wide면 옛 방식')
+    ap.add_argument('--no-wide', dest='wide', action='store_false')
+    ap.add_argument('--lat_max', type=float, default=3.0, help='lateral 한쪽 최대(m). 3=안전복구범위, 8=트랙폭전체')
+    ap.add_argument('--pos_jitter', type=int, default=20, help='스폰 위치 ±N waypoint 다양화')
+    ap.add_argument('--seed', type=int, default=0, help='재현용 시드')
+    ap.add_argument('--fast', action='store_true',
+                    help='실시간 sleep 제거(배치 고속). sync라 데이터 동일')
+    args = ap.parse_args()
+
+    client = carla.Client('localhost', args.port); client.set_timeout(60.0)
+    world = client.load_world('Track01', carla.MapLayer.NONE)
+    for L in [carla.MapLayer.Foliage, carla.MapLayer.Buildings, carla.MapLayer.ParkedVehicles,
+              carla.MapLayer.Props, carla.MapLayer.StreetLights, carla.MapLayer.Particles]:
+        world.unload_map_layer(L)
+    world.set_weather(carla.WeatherParameters.ClearNoon)
+    settings = world.get_settings()
+    settings.synchronous_mode = True
+    settings.fixed_delta_seconds = 0.1          # MPC dt=0.1과 일치
+    world.apply_settings(settings)
+
+    raceline, _ = AMG.load_raceline(RACELINE, v_max=70.0)
+    rxy = np.array([[w['x'], w['y']] for w in raceline])
+    from boundary_dist import compute_dlr
+    dL, dR = compute_dlr(raceline, FROZEN_CONFIG['boundary_pkl'])
+    hw = args.half_width; safety = 0.2
+
+    if args.wide:
+        # ── 스폰: 후보(위치±jitter, lat±lat_max) → 실제벽+컨트롤러코리도어 이중필터 통과분만 ──
+        base_idx = int(np.argmin(np.hypot(rxy[:, 0] - SPAWN_XY[0], rxy[:, 1] - SPAWN_XY[1])))
+        import pickle as _pk
+        from frenet_mpc import FrenetMPCOptimizer, FrenetTransform
+        _bd = _pk.load(open(FROZEN_CONFIG['boundary_pkl'], 'rb'))
+        _cen = np.array(_bd['center'])                            # 트랙 중심선
+        _wl = np.array(_bd['width_left']); _wr = np.array(_bd['width_right'])  # 중심→벽 반폭
+        _ft = FrenetTransform(raceline)
+        _cm = FrenetMPCOptimizer(dict(FROZEN_CONFIG), raceline); _mg = _cm.margin
+
+        def _make_safe(idx, lat):
+            sc = {'start_idx': int(idx) % len(raceline), 'lateral_offset': float(lat),
+                  'yaw_offset': 0.0, 'use_base_spawn': False}
+            sx, sy = spawn_xy(sc, raceline)
+            # ① 트랙 안(inside) 판정: 중심선서 거리 ≤ 트랙반폭 − 차체 − 여유
+            j = int(np.argmin((_cen[:, 0] - sx) ** 2 + (_cen[:, 1] - sy) ** 2))
+            dc = float(np.hypot(_cen[j, 0] - sx, _cen[j, 1] - sy))
+            if dc > min(float(_wl[j]), float(_wr[j])) - hw - safety:
+                return None                                       # 차체가 트랙폭 밖 → 이탈
+            # ② 컨트롤러 코리도어 (infeasible@0 방지)
+            st, _ = _ft.transform(sx, sy, raceline[sc['start_idx']]['yaw'], 0.0)
+            s, e1 = float(st[0]), float(st[1])
+            if not (-(float(_cm.dright_of_s(s)) - _mg) <= e1 <= float(_cm.dleft_of_s(s)) - _mg):
+                return None                                       # 코리도어 밖 → infeasible@0
+            side = 'L' if lat > 0.05 else ('R' if lat < -0.05 else 'C')
+            sc['description'] = f'{side}{abs(lat):.1f}_i{sc["start_idx"]}'
+            return sc
+
+        _rng = np.random.default_rng(args.seed)
+        _latvals = np.linspace(-args.lat_max, args.lat_max, 41)
+        scenarios = []; _tries = 0
+        while len(scenarios) < args.scenarios and _tries < args.scenarios * 80:
+            idx = base_idx + _rng.integers(-args.pos_jitter, args.pos_jitter + 1)
+            lat = float(_rng.choice(_latvals))
+            sc = _make_safe(idx, lat)
+            if sc is not None:
+                scenarios.append(sc)
+            _tries += 1
+        lats = [s['lateral_offset'] for s in scenarios]
+        print(f"↔️ 넓은 lateral 스폰 {len(scenarios)}개 @ idx{base_idx}±{args.pos_jitter} "
+              f"(lateral {min(lats):+.1f}~{max(lats):+.1f}m)")
+    else:
+        # ── 옛 클러스터 방식(스타트 부근 집중) + body-in 필터 ──
+        spawn_idx = int(np.argmin(np.hypot(rxy[:, 0] - SPAWN_XY[0], rxy[:, 1] - SPAWN_XY[1])))
+        scenarios = ScenarioGenerator(raceline).generate_scenarios(
+            num_scenarios=args.scenarios, base_start_idx=spawn_idx)
+        def start_in_track(sc):   # +lat=좌벽(dL,넓음), -lat=우벽(dR,좁음) — 컨트롤러 e1≈lat
+            i = sc['start_idx'] % len(raceline)
+            return -(dR[i] - hw - safety) <= sc['lateral_offset'] <= (dL[i] - hw - safety)
+        skipped = [sc for sc in scenarios if not start_in_track(sc)]
+        scenarios = [sc for sc in scenarios if start_in_track(sc)]
+        if skipped:
+            print(f"⚠️ 코리도어 밖 시작 {len(skipped)}개 배제: {[s['description'] for s in skipped]}")
+
+    bp = world.get_blueprint_library().filter('vehicle.amg_racecar.amg_racecar')[0]
+    bp.set_attribute('role_name', 'hero')
+
+    print(f"\n{'='*60}\n수집 시작: {len(scenarios)}개 시나리오 → {args.out}\n{'='*60}")
+    total = 0
+    try:
+        for i, sc in enumerate(scenarios):
+            print(f"[{i+1}/{len(scenarios)}] {sc['description']} (lat={sc['lateral_offset']:+.1f} yaw={np.rad2deg(sc['yaw_offset']):+.0f}°)")
+            n, summ = run_scenario(world, bp, raceline, sc, args.out,
+                                   f'route_{i:04d}', fc_drop=args.fc_drop,
+                                   dL=dL, dR=dR, half_width=args.half_width,
+                                   realtime=not args.fast)
+            total += n
+            if summ:
+                print(f"    저장(전부) {n}프레임 / {summ['steps']}스텝 "
+                      f"— 플래그: infeasible {summ['infeasible']}, "
+                      f"FC>1 {summ['fc_dropped']}, 차체이탈 {summ['body_dropped']} "
+                      f"(→ validation --delete 로 정리)")
+    finally:
+        settings.synchronous_mode = False; settings.fixed_delta_seconds = None
+        world.apply_settings(settings)
+        print(f"\n{'='*60}\n✅ 완료 — 총 {total} valid 프레임 저장 → {args.out}\n{'='*60}")
+
+
+if __name__ == '__main__':
+    main()

@@ -481,7 +481,7 @@ def run_town04_racing(raceline_override=None, config_override=None):
         'v_max':           60.0,     # 실측 top speed 60.3 m/s (217 km/h)
         'a_min':          -20.6,     # GGV ax_max 정합 (실측 제동 -25.5
         'a_max':           13.0,     # 실측 가속 (고속 감소 → 보수)
-        'ay_max':          20.6,     # A1 δ깔때기 한계 (실측 그립 25.8×0.8)
+        'ay_max':          float(os.environ.get('AY_MAX', '20.6')),   # A1 δ깔때기 한계. AY_MAX=1e6 → funnel 무력화(제약없음 비교)
         'friction_ellipse': os.environ.get('ELLIPSE', '0') != '0',   # ELLIPSE=1 → ax-ay 마찰원 결합제약
         'ax_fric':         20.6,     # 마찰원 반경(대칭). (a/20.6)²+(ay/20.6)²≤1
         # ── 트랙 바운더리 (boundary_only.pkl, 대칭 등폭) ──
@@ -489,7 +489,7 @@ def run_town04_racing(raceline_override=None, config_override=None):
         'd_right':          5.7,
         'margin':           0.0,     # 차폭/2 + 여유
         'boundary_pkl':     'routes/track01_boundary_only.pkl',  # s-종속 d_left/d_right
-        'boundary_mode':    'hard',  # 'hard'|'off' — off=제약없음(이탈 관찰), hard=부등식 제약
+        'boundary_mode':    os.environ.get('BOUNDARY', 'hard'),  # 'hard'|'off' — BOUNDARY=off=트랙제약없음(이탈 관찰)
         # ── 4-corner 바운더리 (차량 사각형 각 코너를 트랙 안에, 방향 e2 반영) ──
         'corner_boundary':  os.environ.get('CORNER', '1') != '0',  # CORNER=0 → 기존 center+margin
         'car_half_length':  2.2675,  # AMG racecar 실측 half-extent (전장 4.535m) — get_amg_extent.py
@@ -497,7 +497,7 @@ def run_town04_racing(raceline_override=None, config_override=None):
         'corner_buffer':    0.0,     # 0=풀트랙(벽 딱 붙는 것 허용) — k=0 스킵과 함께 infeasible↓
         'skip_k0_boundary': os.environ.get('SKIPK0', '1') != '0',  # SKIPK0=0 → k=0(step0) 제약 포함(infeasible 비교용)
         'vref_margin':      1.0,     # GGV(ay_max=17)가 v_ref 제어 → frenet 캡은 no-op 안전망
-        'vref_scale':       0.96,    # v_ref 스케일 (검증본=0.95; 1.0은 코너 진입과속→FC>1 크래시). smoothing OFF면 특히 필요
+        'vref_scale':       0.98,    # v_ref 스케일 (검증본=0.95; 1.0은 코너 진입과속→FC>1 크래시). smoothing OFF면 특히 필요
         # ── 비용 가중 ──
         'q_e1':            25.0,    # 횡오차 (q_v와 스케일 맞춰야 저속 heading 안정)
         'q_e2':            10.0,    # heading오차 (1이면 q_v=3에 압도돼 δ 발산)
@@ -670,7 +670,7 @@ def run_town04_racing(raceline_override=None, config_override=None):
 
             step += 1
 
-            if step > 7000:          # 5랩 완주엔 ~6400스텝 필요 (랩당 ~1120) — 5000이면 4랩서 잘림
+            if step > 13000:         # 10랩 완주용 (랩당 ~1170 → 10랩 ~11700 + 여유). 5랩=7000, 6랩=8000
                 print("\n⏱️ Timeout")
                 break
 

@@ -201,7 +201,7 @@ def main():
     #    box 코너 횡reach = e1 ± (hl·|sin e2| + hw·|cos e2|).  over>body_tol 이면 이탈.
     if dL_s is not None and not np.all(np.isnan(e2)):
         ext  = args.half_length * np.abs(np.sin(e2)) + args.margin * np.abs(np.cos(e2))
-        over = np.maximum((e1 + ext) - dL_s, (-e1 + ext) - dR_s)
+        over = np.maximum((e1 + ext) - dR_s, (-e1 + ext) - dL_s)   # dL/dR swap(부호수정): e1(+왼쪽)이 dL측과 반대
         e1v  = int(np.nansum(over > args.body_tol))
     elif e1_up is not None:                    # 구 로그(e2 없음): lateral 폴백
         e1v = int(np.sum((e1 > e1_up) | (e1 < e1_lo)))

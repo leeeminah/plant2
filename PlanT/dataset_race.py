@@ -13,6 +13,8 @@ from torchvision.transforms.functional import pil_to_tensor
 
 import gzip
 import glob
+import pickle
+import hashlib
 
 from plant_variables import PlanTVariables
 from util.static_extents import CAR_EXTENTS, STATIC_EXTENTS
@@ -219,6 +221,23 @@ class PlanTDataset(Dataset):
             del sample["parked_cars_quant"]
 
     # getitem은 DataLoader가 배치를 만들기 위해 샘플을 하나씩 필요로 할 때 호출되고,한 epoch 동안 샘플 개수만큼 반복된다. 
+    def _precache_path(self, label0_bytes):
+        """디스크 pre-cache(바이너리 전처리) 파일 경로.
+        - transform=None(augment 완전 OFF=결정론적)일 때만 활성 → else None.
+          ⚠️ Manager shared_dict 캐싱과 다름: 메모리 아님(디스크), 결과 박제 아님(augment OFF라 애초에 랜덤 없음).
+        - PREPROC_CACHE env 미설정 시 None(=기존 gzip-JSON 경로).
+        - 키에 input flag 시그니처 포함 → config 바뀌면 자동으로 다른 파일(stale 방지)."""
+        if self.transform is not None:
+            return None
+        cd = os.environ.get("PREPROC_CACHE")
+        if not cd:
+            return None
+        sig = (f"rv{int(bool(self.cfg_train.get('input_route_vref', False)))}"
+               f"_fr{int(bool(self.cfg_train.get('input_frenet', False)))}"
+               f"_bev{int(bool(self.cfg_train.get('input_bev', False)))}|").encode()
+        h = hashlib.md5(sig + label0_bytes).hexdigest()
+        return os.path.join(cd, h[:2], h[2:4], h + ".pkl")
+
     def __getitem__(self, index):
         """Returns the item at index idx."""
 
@@ -246,6 +265,18 @@ class PlanTDataset(Dataset):
             sample.pop("BEV_aug", None)
             sample.pop("output_floating", None)
             return sample
+
+        # ================================================================
+        # 디스크 pre-cache(바이너리 전처리) 읽기 — transform=None일 때만
+        # gzip-JSON ~100개 파싱 대신 pickle 1개 로드 (결정론적이라 결과 동일)
+        # ================================================================
+        _pc_file = self._precache_path(labels[0])
+        if _pc_file is not None and os.path.exists(_pc_file):
+            try:
+                with open(_pc_file, "rb") as _f:
+                    return pickle.load(_f)
+            except Exception:
+                pass  # 손상/미완성 파일 → 아래서 재계산
 
         # ================================================================
         # 디스크 I/O
@@ -639,6 +670,17 @@ class PlanTDataset(Dataset):
 
         sample.pop("BEV_aug", None)
         sample.pop("output_floating", None)
+
+        # ── 디스크 pre-cache 저장 (원자적 rename, 워커 동시쓰기 안전) ──
+        if _pc_file is not None:
+            try:
+                os.makedirs(os.path.dirname(_pc_file), exist_ok=True)
+                _tmp = f"{_pc_file}.tmp{os.getpid()}"
+                with open(_tmp, "wb") as _f:
+                    pickle.dump(sample, _f, protocol=pickle.HIGHEST_PROTOCOL)
+                os.replace(_tmp, _pc_file)
+            except Exception:
+                pass  # 캐시 저장 실패는 학습에 영향 없음(다음에 재계산)
 
         return sample
 

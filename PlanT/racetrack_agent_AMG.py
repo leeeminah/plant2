@@ -73,7 +73,10 @@ AY_MAX      = 20.6      # 제약 판정 기준 (m/s²) — δ funnel & 실측 ay
 N_HORIZON   = 20
 DT          = 0.1       # 10 Hz (수집/ MPC 와 동일)
 SPEED_LIMIT_IDX = 3     # speed_cats[120] = 3
-HALF_WIDTH  = 1.0       # 반차폭 (트랙이탈 판정)
+HALF_WIDTH  = 1.0       # 반차폭 (구 단순 트랙이탈 판정용, body_over)
+BOX_HW      = 1.0309    # 4-corner box 반폭 (validate_dataset·데이터필터와 동일)
+BOX_HL      = 2.2675    # 4-corner box 반장 (yaw시 모서리 횡확장 hl·|sin e2|)
+BOX_TOL     = 0.05      # box 이탈 여유(m) — validate_dataset body_tol과 동일
 ROUTE_DIST  = 100.0     # route lookahead 거리 (dataset_race와 반드시 일치). before_v2=100
 ROUTE_LEN   = 20        # route 포인트 수 (= wps_len)
 VREF_SCALE  = 0.96      # nosmooth_refvel096 수집 vref_scale=0.96 파리티 (scalar target_speed)
@@ -203,13 +206,19 @@ class AMGAgent:
 
     # ---- 추론: (a, δ) k=0 + horizon ----
     @torch.no_grad()
-    def predict(self, speed, route, target_speed):
+    def predict(self, speed, route, target_speed, frenet=None):
         batch = {
             'route': torch.tensor(route, dtype=torch.float32).unsqueeze(0).to(self.device),   # (1,20,2)
             'input_ego_speed': torch.tensor([speed], dtype=torch.float32).to(self.device),    # (1,)
             'target_speed':    torch.tensor([target_speed], dtype=torch.float32).to(self.device),
             'speed_limit':     torch.tensor([SPEED_LIMIT_IDX], dtype=torch.long).to(self.device),
         }
+        # frenet 모델: [e1,e2] 토큰 추가 (수집 FrenetTransform와 동일 계산 → 입력 파리티)
+        if self.input_frenet:
+            if frenet is None:
+                raise ValueError("frenet 모델인데 predict()에 frenet=(e1,e2) 미전달 — 입력 파리티 깨짐")
+            batch['frenet'] = torch.tensor([[float(frenet[0]), float(frenet[1])]],
+                                           dtype=torch.float32).to(self.device)   # (1,2)
         # 모델: (None, None, pred_plan, attn); pred_plan=(None,None,None,pred_controls)
         out = self.lit(batch)
         pred_controls = out[2][3]                 # (1, 20, 2) 정규화 raw
@@ -367,6 +376,15 @@ def run_racetrack(checkpoint_path, raceline_path=RACELINE, boundary_path=BOUNDAR
     bnd      = load_boundary(boundary_path)
     agent    = AMGAgent(checkpoint_path)
 
+    # FrenetTransform(e1,e2 파리티) + compute_dlr(d_left,d_right): 4-corner box 이탈판정 = 데이터 필터와 동일 소스
+    from frenet_mpc_corner import FrenetTransform
+    from boundary_dist import compute_dlr
+    frenet_tf = FrenetTransform(raceline)
+    dL_arr, dR_arr = compute_dlr(raceline, boundary_path)
+    if agent.input_frenet:
+        print("  [frenet] FrenetTransform로 e1,e2 계산해 모델에 피딩 (수집과 동일)")
+    print("  [box] compute_dlr 로드 — 폐루프 4-corner box 이탈판정 (validate_dataset와 동일)")
+
     # lookahead 포인트 수: 100m 커버되도록 raceline 간격에서 산출
     rxy = np.array([[w['x'], w['y']] for w in raceline])
     spacing = float(np.median(np.linalg.norm(np.diff(rxy, axis=0), axis=1)))
@@ -410,8 +428,8 @@ def run_racetrack(checkpoint_path, raceline_path=RACELINE, boundary_path=BOUNDAR
 
     # ── 로깅 버퍼 ──
     log = []
-    n_funnel_viol = n_ay_viol = n_body_exit = 0
-    max_body_over = -1e9
+    n_funnel_viol = n_ay_viol = n_body_exit = n_box_exit = 0
+    max_body_over = max_box_over = -1e9
     max_ay_kin = 0.0
     max_ay_meas = 0.0
     vtrack_err = []          # |v - v_ref| (reference velocity 추종 품질)
@@ -454,9 +472,18 @@ def run_racetrack(checkpoint_path, raceline_path=RACELINE, boundary_path=BOUNDAR
             rw = raceline[route_idx]
             target_speed = float(rw.get('velocity', 30.0)) * VREF_SCALE   # 학습 파리티: 0.95×v_ref
 
+            # FrenetTransform: e1,e2 (수집 파리티) → frenet 입력 + 4-corner box 이탈판정 공용
+            fren, aidx = frenet_tf.transform(px, py, heading, speed)
+            e1_f, e2_f = float(fren[1]), float(fren[2])
+            fren_in = (e1_f, e2_f) if agent.input_frenet else None
+            # 4-corner box: over = max((e1+ext)-dR, (-e1+ext)-dL),  ext = hl·|sin e2| + hw·|cos e2|
+            # ⚠️ e1(+왼쪽) 부호가 compute_dlr d_left/d_right 측과 반대 → dL/dR swap (ground-truth 벽거리로 검증)
+            _ext = BOX_HL * abs(np.sin(e2_f)) + BOX_HW * abs(np.cos(e2_f))
+            box_over = float(max((e1_f + _ext) - dR_arr[aidx], (-e1_f + _ext) - dL_arr[aidx]))
+
             # 추론 연산량 측정 (모델 forward)
             t_inf = time.perf_counter()
-            a_cmd, d_cmd, a_seq, d_seq = agent.predict(speed, route, target_speed)
+            a_cmd, d_cmd, a_seq, d_seq = agent.predict(speed, route, target_speed, frenet=fren_in)
             infer_ms = (time.perf_counter() - t_inf) * 1000.0
             infer_ms_list.append(infer_ms)
 
@@ -469,7 +496,9 @@ def run_racetrack(checkpoint_path, raceline_path=RACELINE, boundary_path=BOUNDAR
             if c['funnel_viol']  > 0: n_funnel_viol += 1
             if c['ay_meas_viol'] > 0: n_ay_viol     += 1
             if c['body_over']    > 0: n_body_exit   += 1
+            if box_over > BOX_TOL:    n_box_exit    += 1
             max_body_over = max(max_body_over, c['body_over'])
+            max_box_over  = max(max_box_over, box_over)
             max_ay_kin    = max(max_ay_kin, abs(c['ay_kin']))
             max_ay_meas   = max(max_ay_meas, abs(c['ay_meas']))
             vtrack_err.append(abs(speed - target_speed))
@@ -490,6 +519,8 @@ def run_racetrack(checkpoint_path, raceline_path=RACELINE, boundary_path=BOUNDAR
                 'funnel_lim': c['funnel_lim'], 'funnel_viol': c['funnel_viol'],
                 'ay_kin': c['ay_kin'], 'ay_ms2': c['ay_meas'], 'ay_max': AY_MAX,
                 'body_over': c['body_over'], 'clearance': c['clearance'],
+                'e2': e2_f, 'e1_frenet': e1_f, 'box_over': box_over,
+                'd_left': float(dL_arr[aidx]), 'd_right': float(dR_arr[aidx]),
                 'infer_ms': infer_ms,
                 'lap': tracker.lap_count, 'route_idx': route_idx,
             })
@@ -523,7 +554,8 @@ def run_racetrack(checkpoint_path, raceline_path=RACELINE, boundary_path=BOUNDAR
         print(f"  lap {tracker.lap_count}/{max_laps} | {len(log)} step ({len(log)*DT:.1f}s)")
         print("[제약 상속 — kinematic ay(=funnel)가 1차 지표]")
         print(f"  kinematic ay 위반 : {n_funnel_viol}/{n} ({100*n_funnel_viol/n:.2f}%)  max={max_ay_kin:.1f} (기준 {AY_MAX})")
-        print(f"  차체 트랙이탈    : {n_body_exit}/{n} ({100*n_body_exit/n:.2f}%)  min_clr={-max_body_over:+.2f}m")
+        print(f"  차체 트랙이탈(단순): {n_body_exit}/{n} ({100*n_body_exit/n:.2f}%)  min_clr={-max_body_over:+.2f}m")
+        print(f"  ★4-corner box이탈 : {n_box_exit}/{n} ({100*n_box_exit/n:.2f}%)  max_over={max_box_over:+.3f}m  (데이터필터와 동일)")
         print(f"  (보조) 실측 ay    : {n_ay_viol}/{n} ({100*n_ay_viol/n:.2f}%)  max={max_ay_meas:.1f}  ← 언더스티어로 kinematic보다 낮음")
         print("[모방 품질 — reference velocity 추종]")
         print(f"  |v - v_ref| 평균 {vte.mean():.2f} m/s (max {vte.max():.1f})")
